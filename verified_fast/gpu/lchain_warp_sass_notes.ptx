@@ -1,0 +1,177 @@
+// ============================================================================
+// lchain_warp_sass_notes.ptx
+// Target: sm_80 / sm_90 (Ampere / Hopper), PTX ISA 8.0
+//
+// Annotated PTX device helpers + Ampere/Hopper SASS microarchitecture notes
+// for the two critical determinism & throughput hot spots in `lchain_warp.cu`:
+//   1. `warp_argmax_u64` (5-stage shfl.sync.down + branchless u64 max)
+//   2. `mg_log2_rn`      (strict IEEE-754 mul.rn.f32 / add.rn.f32 without FFMA)
+//
+// Why PTX/SASS inspection matters here:
+//   (a) Equivalence hazard: `nvcc` defaults to `--fmad=true`, which fuses
+//       `(-0.34484843f * z + 2.02466578f)` into `fma.rn.f32` -> SASS `FFMA`.
+//       That single fused rounding can flip `(int)(lin_pen + 0.5f * log_pen)`
+//       by 1 on boundary values, breaking bit-for-bit parity with stock CPU
+//       `lchain.c`! Explicit `mul.rn.f32` + `add.rn.f32` (SASS `FMUL` + `FADD`)
+//       eliminates this drift completely.
+//   (b) Warp-reduction SASS efficiency:
+//       PTX `shfl.sync.down.b32` on a 64-bit key splits into two 32-bit
+//       `SHFL.DOWN` instructions per stage (10 SHFLs total), paired with
+//       64-bit unsigned max (`ISETP.GT.U32` on hi, `ISETP.GT.U32.AND` on lo
+//       with `ISETP.EQ.U32` on hi, then 2x `SEL`).
+//       Hand-scheduling / interleaving the hi-word SHFL and comparison hides
+//       the 20-cycle SHFL latency on Ampere/Hopper while keeping register
+//       usage <= 40 regs/thread (allowing 48 warps/SM = 75% occupancy).
+// ============================================================================
+
+.version 8.0
+.target sm_80
+.address_size 64
+
+// ----------------------------------------------------------------------------
+// 1. Strict non-contracted `mg_log2_rn(float x)`
+//    Input:  %f_x   (.f32, x >= 2.0f)
+//    Output: %f_out (.f32)
+// ----------------------------------------------------------------------------
+.visible .func (.param .f32 retval) mg_log2_rn_ptx (.param .f32 param_x)
+{
+    .reg .f32 %f<10>;
+    .reg .b32 %r<6>;
+    .reg .s32 %s<2>;
+
+    ld.param.f32    %f1, [param_x];
+    mov.b32         %r1, %f1;                   // z.i = bitcast(x)
+
+    // exp = ((z.i >> 23) & 255) - 128
+    shr.u32         %r2, %r1, 23;
+    and.b32         %r3, %r2, 255;
+    sub.s32         %s1, %r3, 128;
+    cvt.rn.f32.s32  %f2, %s1;                   // log_2 = (float)exp
+
+    // z.i = (z.i & ~(255<<23)) + (127<<23)  => mantissa in [1.0, 2.0)
+    // SASS: single LOP3.LUT (0xE2 / mask-insert) or BFI; 2 cycles
+    and.b32         %r4, %r1, 0x807FFFFF;
+    add.u32         %r5, %r4, 0x3F800000;
+    mov.b32         %f3, %r5;                   // z.f
+
+    // Polynomial WITHOUT FMA contraction (MUST be FMUL + FADD, NEVER FFMA):
+    //   p = (-0.34484843f * z.f + 2.02466578f) * z.f - 0.67487759f
+    //   return log_2 + p
+    mul.rn.f32      %f4, %f3, 0fBEB08FFC;       // -0.34484843f * z.f
+    add.rn.f32      %f5, %f4, 0f40019449;       // + 2.02466578f
+    mul.rn.f32      %f6, %f5, %f3;              // * z.f
+    add.rn.f32      %f7, %f6, 0fBF2CC49C;       // - 0.67487759f
+    add.rn.f32      %f8, %f2, %f7;              // log_2 + p
+
+    st.param.f32    [retval], %f8;
+    ret;
+}
+
+// ----------------------------------------------------------------------------
+// 2. Branchless 5-stage 32-lane warp-shuffle argmax on packed u64 key
+//    key = (score_u32 << 32) | idx_u32
+//    Proved identical to `mg_lchain_dp` backward loop in WarpArgmaxEquiv.lean.
+// ----------------------------------------------------------------------------
+.visible .func (.param .u64 retval) warp_argmax_u64_ptx (.param .u64 param_key)
+{
+    .reg .u64 %rd<4>;
+    .reg .b32 %r_lo, %r_hi, %r_olo, %r_ohi;
+    .reg .pred %p_gt_hi, %p_eq_hi, %p_gt_lo, %p_take;
+
+    ld.param.u64    %rd1, [param_key];
+    mov.b64         {%r_lo, %r_hi}, %rd1;
+
+    // --- Stage 1: offset = 16 ---
+    // SASS target (Ampere/Hopper):
+    //   SHFL.DOWN PT, R_ohi, R_hi, 0x10, 0x1f
+    //   SHFL.DOWN PT, R_olo, R_lo, 0x10, 0x1f
+    //   ISETP.GT.U32.AND  P0, PT, R_ohi, R_hi, PT
+    //   ISETP.EQ.U32.AND  P1, PT, R_ohi, R_hi, PT
+    //   ISETP.GT.U32.AND  P2, PT, R_olo, R_lo, P1
+    //   (or single PLOP3 / ISETP.GT.U32.OR P0, PT, R_olo, R_lo, P0 via carry)
+    //   SEL R_hi, R_ohi, R_hi, P0
+    //   SEL R_lo, R_olo, R_lo, P0
+    shfl.sync.down.b32  %r_ohi, %r_hi, 16, 31, 0xffffffff;
+    shfl.sync.down.b32  %r_olo, %r_lo, 16, 31, 0xffffffff;
+    setp.gt.u32         %p_gt_hi, %r_ohi, %r_hi;
+    setp.eq.u32         %p_eq_hi, %r_ohi, %r_hi;
+    setp.gt.u32         %p_gt_lo, %r_olo, %r_lo;
+    and.pred            %p_take, %p_eq_hi, %p_gt_lo;
+    or.pred             %p_take, %p_gt_hi, %p_take;
+    selp.b32            %r_hi, %r_ohi, %r_hi, %p_take;
+    selp.b32            %r_lo, %r_olo, %r_lo, %p_take;
+
+    // --- Stage 2: offset = 8 ---
+    shfl.sync.down.b32  %r_ohi, %r_hi, 8, 31, 0xffffffff;
+    shfl.sync.down.b32  %r_olo, %r_lo, 8, 31, 0xffffffff;
+    setp.gt.u32         %p_gt_hi, %r_ohi, %r_hi;
+    setp.eq.u32         %p_eq_hi, %r_ohi, %r_hi;
+    setp.gt.u32         %p_gt_lo, %r_olo, %r_lo;
+    and.pred            %p_take, %p_eq_hi, %p_gt_lo;
+    or.pred             %p_take, %p_gt_hi, %p_take;
+    selp.b32            %r_hi, %r_ohi, %r_hi, %p_take;
+    selp.b32            %r_lo, %r_olo, %r_lo, %p_take;
+
+    // --- Stage 3: offset = 4 ---
+    shfl.sync.down.b32  %r_ohi, %r_hi, 4, 31, 0xffffffff;
+    shfl.sync.down.b32  %r_olo, %r_lo, 4, 31, 0xffffffff;
+    setp.gt.u32         %p_gt_hi, %r_ohi, %r_hi;
+    setp.eq.u32         %p_eq_hi, %r_ohi, %r_hi;
+    setp.gt.u32         %p_gt_lo, %r_olo, %r_lo;
+    and.pred            %p_take, %p_eq_hi, %p_gt_lo;
+    or.pred             %p_take, %p_gt_hi, %p_take;
+    selp.b32            %r_hi, %r_ohi, %r_hi, %p_take;
+    selp.b32            %r_lo, %r_olo, %r_lo, %p_take;
+
+    // --- Stage 4: offset = 2 ---
+    shfl.sync.down.b32  %r_ohi, %r_hi, 2, 31, 0xffffffff;
+    shfl.sync.down.b32  %r_olo, %r_lo, 2, 31, 0xffffffff;
+    setp.gt.u32         %p_gt_hi, %r_ohi, %r_hi;
+    setp.eq.u32         %p_eq_hi, %r_ohi, %r_hi;
+    setp.gt.u32         %p_gt_lo, %r_olo, %r_lo;
+    and.pred            %p_take, %p_eq_hi, %p_gt_lo;
+    or.pred             %p_take, %p_gt_hi, %p_take;
+    selp.b32            %r_hi, %r_ohi, %r_hi, %p_take;
+    selp.b32            %r_lo, %r_olo, %r_lo, %p_take;
+
+    // --- Stage 5: offset = 1 ---
+    shfl.sync.down.b32  %r_ohi, %r_hi, 1, 31, 0xffffffff;
+    shfl.sync.down.b32  %r_olo, %r_lo, 1, 31, 0xffffffff;
+    setp.gt.u32         %p_gt_hi, %r_ohi, %r_hi;
+    setp.eq.u32         %p_eq_hi, %r_ohi, %r_hi;
+    setp.gt.u32         %p_gt_lo, %r_olo, %r_lo;
+    and.pred            %p_take, %p_eq_hi, %p_gt_lo;
+    or.pred             %p_take, %p_gt_hi, %p_take;
+    selp.b32            %r_hi, %r_ohi, %r_hi, %p_take;
+    selp.b32            %r_lo, %r_olo, %r_lo, %p_take;
+
+    mov.b64         %rd2, {%r_lo, %r_hi};
+    st.param.u64    [retval], %rd2;
+    ret;
+}
+
+// ============================================================================
+// SASS MICROARCHITECTURE & VERIFICATION NOTES (Ampere sm_80 / Hopper sm_90):
+//
+// 1. Where hand-tuned SASS DOES pay off:
+//    - In `warp_argmax_u64`, `ptxas` sometimes emits `setp` + `selp` cleanly,
+//      but in the KSW2 `ksw_extd2` anti-diagonal inner loop (16x int8 packed
+//      into 4x 32-bit registers via `VMIN4`/`VMAX4`/`VIADD` / DPX `VIMNMX3` on
+//      Hopper sm_90), `ptxas` often fails to emit `VIMNMX3.S32` or inserts
+//      unnecessary `PRMT` byte-unpack instructions. On Hopper (sm_90), DPX
+//      instructions (`__vimax3_s32`, `__vadd4`, `PRMT`) give a 2-3x instruction
+//      count reduction in KSW2 anti-diagonals.
+//    - In `lchain_warp.cu`, register budget is the limiter: keeping live
+//      registers <= 40/thread yields 48 warps/SM (1536 threads/SM) so the
+//      20-cycle `SHFL.DOWN` + L1 load latency is hidden by warp interleaving.
+//
+// 2. Where hand-tuned SASS does NOT pay off:
+//    - Writing the entire `comput_sc` branch tree in raw SASS is brittle across
+//      GPU generations (sm_80 -> sm_89 -> sm_90 -> sm_100 change SASS opcodes
+//      and scoreboard encodings) and yields <5% over clean PTX with explicit
+//      `mul.rn.f32`/`add.rn.f32` and `__launch_bounds__(256, 6)`.
+//    - Better strategy: keep PTX as the verified IR boundary, run `ptxas -v`
+//      + `cuobjdump --dump-sass` as an automated translation-validation gate
+//      (asserting: zero `FFMA` in `mg_log2_rn`/`comput_sc`, exact `SHFL.DOWN`
+//      mask `0x1f`, zero local-memory spills `0 bytes stack frame`).
+// ============================================================================

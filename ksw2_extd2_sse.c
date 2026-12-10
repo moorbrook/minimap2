@@ -10,11 +10,17 @@
 #include <emmintrin.h>
 #endif
 
-#ifdef KSW_SSE2_ONLY
+#if defined(MM2_VERIFIED_NEON) && defined(__aarch64__) && defined(__ARM_NEON)
+#include "verified_fast/c/neon_sse41_boost.h"
+#undef KSW_SSE2_ONLY
+#ifndef __SSE4_1__
+#define __SSE4_1__ 1
+#endif
+#elif defined(KSW_SSE2_ONLY)
 #undef __SSE4_1__
 #endif
 
-#ifdef __SSE4_1__
+#if defined(__SSE4_1__) && !(defined(MM2_VERIFIED_NEON) && defined(__aarch64__) && defined(__ARM_NEON))
 #ifdef USE_SIMDE
 #include <simde/x86/sse4.1.h>
 #else
@@ -35,6 +41,24 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 				   int8_t q, int8_t e, int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez)
 #endif // ~KSW_CPU_DISPATCH
 {
+#if defined(MM2_VERIFIED_NEON) && defined(__aarch64__) && defined(__ARM_NEON)
+#define __dp_code_block1 \
+	z = _mm_load_si128(&s[t]); \
+	tmp = _mm_load_si128(&x[t]);                     /* tmp <- x[r-1][t..t+15] */ \
+	xt1 = mm2_neon_ext15(x1_, tmp);                  /* 1-cycle ext.16b: x[r-1][t-1..t+14] */ \
+	x1_ = tmp; \
+	tmp = _mm_load_si128(&v[t]);                     /* tmp <- v[r-1][t..t+15] */ \
+	vt1 = mm2_neon_ext15(v1_, tmp);                  /* 1-cycle ext.16b: v[r-1][t-1..t+14] */ \
+	v1_ = tmp; \
+	a = _mm_add_epi8(xt1, vt1);                      /* a <- x[r-1][t-1..t+14] + v[r-1][t-1..t+14] */ \
+	ut = _mm_load_si128(&u[t]);                      /* ut <- u[t..t+15] */ \
+	b = _mm_add_epi8(_mm_load_si128(&y[t]), ut);     /* b <- y[r-1][t..t+15] + u[r-1][t..t+15] */ \
+	tmp = _mm_load_si128(&x2[t]); \
+	x2t1 = mm2_neon_ext15(x21_, tmp); \
+	x21_ = tmp; \
+	a2= _mm_add_epi8(x2t1, vt1); \
+	b2= _mm_add_epi8(_mm_load_si128(&y2[t]), ut);
+#else
 #define __dp_code_block1 \
 	z = _mm_load_si128(&s[t]); \
 	xt1 = _mm_load_si128(&x[t]);                     /* xt1 <- x[r-1][t..t+15] */ \
@@ -54,6 +78,7 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	x21_= tmp; \
 	a2= _mm_add_epi8(x2t1, vt1); \
 	b2= _mm_add_epi8(_mm_load_si128(&y2[t]), ut);
+#endif
 
 #define __dp_code_block2 \
 	_mm_store_si128(&u[t], _mm_sub_epi8(z, vt1));    /* u[r][t..t+15] <- z - v[r-1][t-1..t+14] */ \
@@ -183,9 +208,15 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 				((uint8_t*)s)[t] = mat[sf[t] * m + qrr[t]];
 		}
 		// core loop
+#if defined(MM2_VERIFIED_NEON) && defined(__aarch64__) && defined(__ARM_NEON)
+		x1_  = mm2_neon_init_carry(x1);
+		x21_ = mm2_neon_init_carry(x21);
+		v1_  = mm2_neon_init_carry(v1);
+#else
 		x1_  = _mm_cvtsi32_si128((uint8_t)x1);
 		x21_ = _mm_cvtsi32_si128((uint8_t)x21);
 		v1_  = _mm_cvtsi32_si128((uint8_t)v1);
+#endif
 		st_ = st / 16, en_ = en / 16;
 		assert(en_ - st_ + 1 <= n_col_);
 		if (!with_cigar) { // score only
@@ -324,10 +355,92 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 			int32_t max_H, max_t;
 			// compute H[], max_H and max_t
 			if (r > 0) {
-				int32_t HH[4], tt[4], en1 = st0 + (en0 - st0) / 4 * 4, i;
-				__m128i max_H_, max_t_;
 				max_H = H[en0] = en0 > 0? H[en0-1] + u8[en0] : H[en0] + v8[en0]; // special casing the last element
 				max_t = en0;
+#if defined(MM2_VERIFIED_NEON) && defined(__aarch64__) && defined(__ARM_NEON)
+				{
+					int32_t en16 = st0 + ((en0 - st0) & ~15);
+					int32x4_t mH0 = vdupq_n_s32(max_H), mT0 = vdupq_n_s32(-1);
+					int32x4_t mH1 = vdupq_n_s32(max_H), mT1 = vdupq_n_s32(-1);
+					int32x4_t mH2 = vdupq_n_s32(max_H), mT2 = vdupq_n_s32(-1);
+					int32x4_t mH3 = vdupq_n_s32(max_H), mT3 = vdupq_n_s32(-1);
+					const int32_t off0[4] = {0, 1, 2, 3};
+					int32x4_t vt0 = vaddq_s32(vdupq_n_s32(st0), vld1q_s32(off0));
+					int32x4_t vt1 = vaddq_s32(vt0, vdupq_n_s32(4));
+					int32x4_t vt2 = vaddq_s32(vt0, vdupq_n_s32(8));
+					int32x4_t vt3 = vaddq_s32(vt0, vdupq_n_s32(12));
+					const int32x4_t v16_step = vdupq_n_s32(16);
+					for (t = st0; t < en16; t += 16) {
+						int8x16_t v16 = vld1q_s8(&v8[t]);
+						int16x8_t lo16 = vmovl_s8(vget_low_s8(v16));
+						int16x8_t hi16 = vmovl_s8(vget_high_s8(v16));
+						int32x4_t d0 = vmovl_s16(vget_low_s16(lo16));
+						int32x4_t d1 = vmovl_s16(vget_high_s16(lo16));
+						int32x4_t d2 = vmovl_s16(vget_low_s16(hi16));
+						int32x4_t d3 = vmovl_s16(vget_high_s16(hi16));
+						int32x4_t h0 = vaddq_s32(vld1q_s32(&H[t]),      d0);
+						int32x4_t h1 = vaddq_s32(vld1q_s32(&H[t + 4]),  d1);
+						int32x4_t h2 = vaddq_s32(vld1q_s32(&H[t + 8]),  d2);
+						int32x4_t h3 = vaddq_s32(vld1q_s32(&H[t + 12]), d3);
+						vst1q_s32(&H[t],      h0);
+						vst1q_s32(&H[t + 4],  h1);
+						vst1q_s32(&H[t + 8],  h2);
+						vst1q_s32(&H[t + 12], h3);
+						uint32x4_t c0 = vcgtq_s32(h0, mH0);
+						uint32x4_t c1 = vcgtq_s32(h1, mH1);
+						uint32x4_t c2 = vcgtq_s32(h2, mH2);
+						uint32x4_t c3 = vcgtq_s32(h3, mH3);
+						mH0 = vbslq_s32(c0, h0, mH0); mT0 = vbslq_s32(c0, vt0, mT0);
+						mH1 = vbslq_s32(c1, h1, mH1); mT1 = vbslq_s32(c1, vt1, mT1);
+						mH2 = vbslq_s32(c2, h2, mH2); mT2 = vbslq_s32(c2, vt2, mT2);
+						mH3 = vbslq_s32(c3, h3, mH3); mT3 = vbslq_s32(c3, vt3, mT3);
+						vt0 = vaddq_s32(vt0, v16_step);
+						vt1 = vaddq_s32(vt1, v16_step);
+						vt2 = vaddq_s32(vt2, v16_step);
+						vt3 = vaddq_s32(vt3, v16_step);
+					}
+					/* Handle remaining 4-element chunks [en16 .. en1) */
+					{
+						int32_t en1 = st0 + ((en0 - st0) & ~3);
+						for (; t < en1; t += 4) {
+							int32x4_t d0 = mm2_neon_load4_s8_to_s32(&v8[t]);
+							int32x4_t h0 = vaddq_s32(vld1q_s32(&H[t]), d0);
+							vst1q_s32(&H[t], h0);
+							uint32x4_t c0 = vcgtq_s32(h0, mH0);
+							int32x4_t vt = vaddq_s32(vdupq_n_s32(t), vld1q_s32(off0));
+							mH0 = vbslq_s32(c0, h0, mH0);
+							mT0 = vbslq_s32(c0, vt, mT0);
+						}
+					}
+					/* Reduce 4 accumulators per mod-4 lane (smallest T wins within each lane),
+					 * then reduce across lanes 0..3 with strict `max_H < HH[i]` to match stock KSW2 bit-for-bit. */
+					{
+						uint32x4_t g01 = vorrq_u32(vcgtq_s32(mH1, mH0), vandq_u32(vceqq_s32(mH1, mH0), vcltq_s32(mT1, mT0)));
+						g01 = vandq_u32(g01, vcgeq_s32(mT1, vdupq_n_s32(0)));
+						mH0 = vbslq_s32(g01, mH1, mH0); mT0 = vbslq_s32(g01, mT1, mT0);
+
+						uint32x4_t g23 = vorrq_u32(vcgtq_s32(mH3, mH2), vandq_u32(vceqq_s32(mH3, mH2), vcltq_s32(mT3, mT2)));
+						g23 = vandq_u32(g23, vcgeq_s32(mT3, vdupq_n_s32(0)));
+						mH2 = vbslq_s32(g23, mH3, mH2); mT2 = vbslq_s32(g23, mT3, mT2);
+
+						uint32x4_t g02 = vorrq_u32(vcgtq_s32(mH2, mH0), vandq_u32(vceqq_s32(mH2, mH0), vcltq_s32(mT2, mT0)));
+						g02 = vandq_u32(g02, vcgeq_s32(mT2, vdupq_n_s32(0)));
+						mH0 = vbslq_s32(g02, mH2, mH0); mT0 = vbslq_s32(g02, mT2, mT0);
+
+						int32_t HH[4], TT[4], i;
+						vst1q_s32(HH, mH0);
+						vst1q_s32(TT, mT0);
+						for (i = 0; i < 4; ++i)
+							if (max_H < HH[i]) max_H = HH[i], max_t = TT[i];
+					}
+					for (; t < en0; ++t) {
+						H[t] += (int32_t)v8[t];
+						if (H[t] > max_H) max_H = H[t], max_t = t;
+					}
+				}
+#else
+				int32_t HH[4], tt[4], en1 = st0 + (en0 - st0) / 4 * 4, i;
+				__m128i max_H_, max_t_;
 				max_H_ = _mm_set1_epi32(max_H);
 				max_t_ = _mm_set1_epi32(max_t);
 				for (t = st0; t < en1; t += 4) { // this implements: H[t]+=v8[t]-qe; if(H[t]>max_H) max_H=H[t],max_t=t;
@@ -355,6 +468,7 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 					if (H[t] > max_H)
 						max_H = H[t], max_t = t;
 				}
+#endif
 			} else H[0] = v8[0] - qe, max_H = H[0], max_t = 0; // special casing r==0
 			// update ez
 			if (en0 == tlen - 1 && H[en0] > ez->mte)

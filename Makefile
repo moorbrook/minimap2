@@ -25,6 +25,11 @@ ifeq ($(aarch64),)	#if aarch64 is not defined
 	CFLAGS+=-D_FILE_OFFSET_BITS=64 -mfpu=neon -fsigned-char
 else				#if aarch64 is defined
 	CFLAGS+=-D_FILE_OFFSET_BITS=64 -fsigned-char
+ifneq ($(verified_neon),)
+	CFLAGS+=-O3 -mcpu=native -DMM2_VERIFIED_NEON
+	INCLUDES+=-I.
+	OBJS+=verified_fast/src/lchain_soa_proto.o
+endif
 endif
 endif
 

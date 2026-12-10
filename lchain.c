@@ -145,9 +145,20 @@ static inline int32_t comput_sc(const mm128_t *ai, const mm128_t *aj, int32_t ma
  *   u[]: score<<32 | #anchors (sum of lower 32 bits of u[] is the returned length of a[])
  * input a[] is deallocated on return
  */
+#if defined(MM2_VERIFIED_NEON) && (defined(__ARM_NEON) || defined(__aarch64__))
+extern mm128_t *mg_lchain_dp_soa(int max_dist_x, int max_dist_y, int bw, int max_skip, int max_iter,
+                                 int min_cnt, int min_sc, float chn_pen_gap, float chn_pen_skip,
+                                 int is_cdna, int n_seg, int64_t n, mm128_t *a,
+                                 int *n_u_, uint64_t **_u, void *km);
+#endif
+
 mm128_t *mg_lchain_dp(int max_dist_x, int max_dist_y, int bw, int max_skip, int max_iter, int min_cnt, int min_sc, float chn_pen_gap, float chn_pen_skip,
 					  int is_cdna, int n_seg, int64_t n, mm128_t *a, int *n_u_, uint64_t **_u, void *km)
 { // TODO: make sure this works when n has more than 32 bits
+#if defined(MM2_VERIFIED_NEON) && (defined(__ARM_NEON) || defined(__aarch64__))
+	return mg_lchain_dp_soa(max_dist_x, max_dist_y, bw, max_skip, max_iter, min_cnt, min_sc,
+	                        chn_pen_gap, chn_pen_skip, is_cdna, n_seg, n, a, n_u_, _u, km);
+#endif
 	int32_t *f, *t, *v, n_u, n_v, mmax_f = 0, max_drop = bw;
 	int64_t *p, i, j, max_ii, st = 0;
 	uint64_t *u;
