@@ -5,6 +5,10 @@
 #include "minimap.h"
 #include "mmpriv.h"
 #include "ksw2.h"
+#ifdef MM2_METAL_GPU
+#include "kthread.h"
+#include "verified_fast/metal/ksw2_metal.h"
+#endif
 
 #define MM_MAX_QLEN_FLANK 100
 
@@ -642,7 +646,12 @@ static inline void mm_get_junc(const mm_idx_t *mi, int32_t ctg, int32_t st, int3
 	else memset(junc, 0, en - st);
 }
 
+#ifdef MM2_METAL_GPU
+static void mm_align1_core(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int qlen, uint8_t *qseq0[2], mm_reg1_t *r, mm_reg1_t *r2, int n_a, mm128_t *a, ksw_extz_t *ez, int splice_flag,
+                           const mm_metal_chain_pre_t *pre_c, const mm_metal_gap_task_t *gap_tasks, const ksw_extz_t *ez_cache)
+#else
 static void mm_align1(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int qlen, uint8_t *qseq0[2], mm_reg1_t *r, mm_reg1_t *r2, int n_a, mm128_t *a, ksw_extz_t *ez, int splice_flag)
+#endif
 {
 	int is_sr = !!(opt->flag & MM_F_SR), is_splice = !!(opt->flag & MM_F_SPLICE), is_sr_rna = (!!(opt->flag & MM_F_SR_RNA) && is_splice);
 	int32_t rid = a[r->as].x<<1>>33, rev = a[r->as].x>>63, as1, cnt1;
@@ -668,6 +677,12 @@ static void mm_align1(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int 
 		re = (int32_t)a[as1+cnt1-1].x + 1;
 		qe = (int32_t)a[as1+cnt1-1].y + 1;
 	} else {
+#ifdef MM2_METAL_GPU
+		if (pre_c) {
+			as1 = pre_c->as1;
+			cnt1 = pre_c->cnt1;
+		} else {
+#endif
 		if (!(opt->flag & MM_F_NO_END_FLT)) {
 			if (is_splice)
 				mm_fix_bad_ends_splice(km, opt, mi, r, mat, qlen, qseq0, a, &as1, &cnt1);
@@ -676,6 +691,9 @@ static void mm_align1(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int 
 		} else as1 = r->as, cnt1 = r->cnt;
 		mm_filter_bad_seeds(km, as1, cnt1, a, 10, 40, opt->max_gap>>1, 10);
 		mm_filter_bad_seeds_alt(km, as1, cnt1, a, 30, opt->max_gap>>1);
+#ifdef MM2_METAL_GPU
+		}
+#endif
 		mm_adjust_minier(mi, qseq0, &a[as1], &rs, &qs);
 		mm_adjust_minier(mi, qseq0, &a[as1 + cnt1 - 1], &re, &qe);
 	}
@@ -800,6 +818,10 @@ static void mm_align1(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int 
 	re1 = rs, qe1 = qs;
 	assert(qs1 >= 0 && rs1 >= 0);
 
+#ifdef MM2_METAL_GPU
+	int32_t g_cur = pre_c ? pre_c->gap_off : 0;
+	int32_t g_end = pre_c ? (pre_c->gap_off + pre_c->n_gaps) : 0;
+#endif
 	for (i = is_sr? cnt1 - 1 : 1; i < cnt1; ++i) { // gap filling; for short genomic reads, fill from the first seed to the last
 		if ((a[as1+i].y & (MM_SEED_IGNORE|MM_SEED_TANDEM)) && i != cnt1 - 1) continue;
 		if (is_sr && !(mi->flag & MM_I_HPC)) {
@@ -809,6 +831,7 @@ static void mm_align1(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int 
 		re1 = re, qe1 = qe;
 		if (i == cnt1 - 1 || (a[as1+i].y&MM_SEED_LONG_JOIN) || (qe - qs >= opt->min_ksw_len && re - rs >= opt->min_ksw_len)) { // gap filling
 			int j, bw1 = bw_long, zdrop_code;
+			const ksw_extz_t *ez_use = ez;
 			if (a[as1+i].y & MM_SEED_LONG_JOIN)
 				bw1 = qe - qs > re - rs? qe - qs : re - rs;
 			// perform alignment
@@ -833,40 +856,52 @@ static void mm_align1(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int 
 				else
 					mm_align_pair(km, opt, qe - qs, qseq, re - rs, tseq, junc, mat, bw1, -1, opt->zdrop, ksw_flag|KSW_EZ_APPROX_MAX, ez);
 			} else { // perform normal gapped alignment
+#ifdef MM2_METAL_GPU
+				while (g_cur < g_end && gap_tasks[g_cur].gap_i < i) ++g_cur;
+				if (pre_c && ez_cache && g_cur < g_end && gap_tasks[g_cur].gap_i == i && gap_tasks[g_cur].ez_idx >= 0) {
+					ez_use = &ez_cache[gap_tasks[g_cur].ez_idx];
+					++g_cur;
+				} else {
+#endif
 				int32_t skip_full = 0;
 				if (is_sr_rna)
 					skip_full = mm_align_sr_rna(km, opt, qe - qs, qseq, re - rs, tseq, junc, tseq2, junc2, mat, bw1, -1, opt->zdrop, ksw_flag|KSW_EZ_APPROX_MAX, ez);
 				if (!skip_full)
 					mm_align_pair(km, opt, qe - qs, qseq, re - rs, tseq, junc, mat, bw1, -1, opt->zdrop, ksw_flag|KSW_EZ_APPROX_MAX, ez); // first pass: with approximate Z-drop
+#ifdef MM2_METAL_GPU
+				}
+#endif
 			}
 			// test Z-drop and inversion Z-drop
-			if ((zdrop_code = mm_test_zdrop(km, opt, qseq, tseq, ez->n_cigar, ez->cigar, mat)) != 0)
+			if ((zdrop_code = mm_test_zdrop(km, opt, qseq, tseq, ez_use->n_cigar, ez_use->cigar, mat)) != 0) {
 				mm_align_pair(km, opt, qe - qs, qseq, re - rs, tseq, junc, mat, bw1, -1, zdrop_code == 2? opt->zdrop_inv : opt->zdrop, ksw_flag, ez); // second pass: lift approximate
+				ez_use = ez;
+			}
 			// update CIGAR
-			if (ez->n_cigar > 0)
-				mm_append_cigar(r, ez->n_cigar, ez->cigar);
-			if (ez->zdropped) { // truncated by Z-drop; TODO: sometimes Z-drop kicks in because the next seed placement is wrong. This can be fixed in principle.
+			if (ez_use->n_cigar > 0)
+				mm_append_cigar(r, ez_use->n_cigar, ez_use->cigar);
+			if (ez_use->zdropped) { // truncated by Z-drop; TODO: sometimes Z-drop kicks in because the next seed placement is wrong. This can be fixed in principle.
 				if (!r->p) {
-					assert(ez->n_cigar == 0);
+					assert(ez_use->n_cigar == 0);
 					uint32_t capacity = sizeof(mm_extra_t)/4;
 					kroundup32(capacity);
 					r->p = (mm_extra_t*)calloc(capacity, 4);
 					r->p->capacity = capacity;
 				}
 				for (j = i - 1; j >= 0; --j)
-					if ((int32_t)a[as1 + j].x <= rs + ez->max_t)
+					if ((int32_t)a[as1 + j].x <= rs + ez_use->max_t)
 						break;
 				dropped = 1;
 				if (j < 0) j = 0;
-				r->p->dp_score += ez->max;
-				re1 = rs + (ez->max_t + 1);
-				qe1 = qs + (ez->max_q + 1);
+				r->p->dp_score += ez_use->max;
+				re1 = rs + (ez_use->max_t + 1);
+				qe1 = qs + (ez_use->max_q + 1);
 				if (cnt1 - (j + 1) >= opt->min_cnt) {
 					mm_split_reg(r, r2, as1 + j + 1 - r->as, qlen, a, !!(opt->flag&MM_F_QSTRAND));
 					if (zdrop_code == 2) r2->split_inv = 1;
 				}
 				break;
-			} else r->p->dp_score += ez->score;
+			} else r->p->dp_score += ez_use->score;
 			rs = re, qs = qe;
 		}
 	}
@@ -912,6 +947,13 @@ static void mm_align1(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int 
 	kfree(km, tseq);
 	kfree(km, junc);
 }
+
+#ifdef MM2_METAL_GPU
+static inline void mm_align1(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int qlen, uint8_t *qseq0[2], mm_reg1_t *r, mm_reg1_t *r2, int n_a, mm128_t *a, ksw_extz_t *ez, int splice_flag)
+{
+	mm_align1_core(km, opt, mi, qlen, qseq0, r, r2, n_a, a, ez, splice_flag, 0, 0, 0);
+}
+#endif
 
 static int mm_align1_inv(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi, int qlen, uint8_t *qseq0[2], const mm_reg1_t *r1, const mm_reg1_t *r2, mm_reg1_t *r_inv, ksw_extz_t *ez)
 { // NB: this doesn't work with the qstrand mode
@@ -1118,3 +1160,448 @@ mm_reg1_t *mm_align_skeleton(void *km, const mm_mapopt_t *opt, const mm_idx_t *m
 	mm_hit_sort(km, n_regs_, regs, opt->alt_drop);
 	return regs;
 }
+
+#ifdef MM2_METAL_GPU
+#include <stdio.h>
+#include <time.h>
+
+static double metal_now_sec(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+void mm_metal_read_pre_free(mm_metal_read_pre_t *pre)
+{
+	if (!pre) return;
+	free(pre->qseq0_buf);
+	free(pre->chains);
+	pre->qseq0_buf = 0;
+	pre->chains = 0;
+}
+
+void mm_metal_gap_pool_free(mm_metal_gap_pool_t *pool)
+{
+	if (!pool) return;
+	free(pool->tasks);
+	free(pool->q_buf);
+	free(pool->t_buf);
+	memset(pool, 0, sizeof(*pool));
+}
+
+static void mm_metal_gap_pool_push(mm_metal_gap_pool_t *pool, int32_t gap_i,
+                                   const uint8_t *qseq, int32_t qlen,
+                                   const uint8_t *tseq, int32_t tlen,
+                                   int32_t w, int32_t zdrop, int32_t end_bonus, int32_t flag)
+{
+	if (pool->n_tasks == pool->cap_tasks) {
+		pool->cap_tasks = pool->cap_tasks ? pool->cap_tasks * 2 : 1024;
+		pool->tasks = (mm_metal_gap_task_t*)realloc(pool->tasks, (size_t)pool->cap_tasks * sizeof(mm_metal_gap_task_t));
+	}
+	if (pool->q_len + (size_t)qlen > pool->q_cap) {
+		size_t nc = pool->q_cap ? pool->q_cap * 2 : (1u << 20);
+		while (nc < pool->q_len + (size_t)qlen) nc *= 2;
+		pool->q_buf = (uint8_t*)realloc(pool->q_buf, nc);
+		pool->q_cap = nc;
+	}
+	if (pool->t_len + (size_t)tlen > pool->t_cap) {
+		size_t nc = pool->t_cap ? pool->t_cap * 2 : (1u << 20);
+		while (nc < pool->t_len + (size_t)tlen) nc *= 2;
+		pool->t_buf = (uint8_t*)realloc(pool->t_buf, nc);
+		pool->t_cap = nc;
+	}
+	mm_metal_gap_task_t *tk = &pool->tasks[pool->n_tasks];
+	tk->gap_i     = gap_i;
+	tk->ez_idx    = (int32_t)pool->n_tasks;
+	tk->q_off     = (uint32_t)pool->q_len;
+	tk->t_off     = (uint32_t)pool->t_len;
+	tk->qlen      = qlen;
+	tk->tlen      = tlen;
+	tk->w         = w;
+	tk->zdrop     = zdrop;
+	tk->end_bonus = end_bonus;
+	tk->flag      = flag;
+	memcpy(pool->q_buf + pool->q_len, qseq, (size_t)qlen);
+	memcpy(pool->t_buf + pool->t_len, tseq, (size_t)tlen);
+	pool->q_len += (size_t)qlen;
+	pool->t_len += (size_t)tlen;
+	pool->n_tasks++;
+}
+
+void mm_metal_prescan_read(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi,
+                           int qlen, const char *qstr, int n_regs, mm_reg1_t *regs,
+                           mm128_t *a, mm_metal_read_pre_t *pre_out,
+                           mm_metal_gap_pool_t *pool)
+{
+	extern unsigned char seq_nt4_table[256];
+	int32_t c, i;
+	uint8_t *qseq0[2];
+	int32_t bw, bw_long, ksw_flag = 0;
+
+	memset(pre_out, 0, sizeof(*pre_out));
+	pre_out->n_regs = n_regs;
+	pre_out->qseq0_buf = (uint8_t*)malloc((size_t)qlen * 2);
+	qseq0[0] = pre_out->qseq0_buf;
+	qseq0[1] = pre_out->qseq0_buf + qlen;
+	for (i = 0; i < qlen; ++i) {
+		qseq0[0][i] = seq_nt4_table[(uint8_t)qstr[i]];
+		qseq0[1][qlen - 1 - i] = qseq0[0][i] < 4? 3 - qseq0[0][i] : 4;
+	}
+	pre_out->n_a = mm_squeeze_a(km, n_regs, regs, a);
+	if (n_regs <= 0) return;
+
+	pre_out->chains = (mm_metal_chain_pre_t*)calloc((size_t)n_regs, sizeof(mm_metal_chain_pre_t));
+	bw = (int)(opt->bw * 1.5 + 1.);
+	bw_long = (int)(opt->bw_long * 1.5 + 1.);
+	if (bw_long < bw) bw_long = bw;
+	if (opt->transition != 0 && opt->b != opt->transition)
+		ksw_flag |= KSW_EZ_GENERIC_SC;
+
+	uint8_t *tseq_tmp = 0;
+	int32_t tseq_cap = 0;
+
+	for (c = 0; c < n_regs; ++c) {
+		mm_reg1_t *r = &regs[c];
+		mm_metal_chain_pre_t *pc = &pre_out->chains[c];
+		int32_t as1, cnt1, rs, qs, re, qe, rid, rev;
+		if (r->cnt == 0) continue;
+		rid = a[r->as].x<<1>>33;
+		rev = a[r->as].x>>63;
+		if (!(opt->flag & MM_F_NO_END_FLT))
+			mm_fix_bad_ends(r, a, opt->bw, opt->min_chain_score * 2, &as1, &cnt1);
+		else
+			as1 = r->as, cnt1 = r->cnt;
+		mm_filter_bad_seeds(km, as1, cnt1, a, 10, 40, opt->max_gap>>1, 10);
+		mm_filter_bad_seeds_alt(km, as1, cnt1, a, 30, opt->max_gap>>1);
+		mm_adjust_minier(mi, qseq0, &a[as1], &rs, &qs);
+		pc->as1 = as1;
+		pc->cnt1 = cnt1;
+		pc->gap_off = (int32_t)pool->n_tasks;
+
+		for (i = 1; i < cnt1; ++i) {
+			if ((a[as1+i].y & (MM_SEED_IGNORE|MM_SEED_TANDEM)) && i != cnt1 - 1) continue;
+			mm_adjust_minier(mi, qseq0, &a[as1 + i], &re, &qe);
+			if (i == cnt1 - 1 || (a[as1+i].y & MM_SEED_LONG_JOIN) || (qe - qs >= opt->min_ksw_len && re - rs >= opt->min_ksw_len)) {
+				int32_t qlen_g = qe - qs, tlen_g = re - rs;
+				int32_t bw1 = bw_long;
+				if (a[as1+i].y & MM_SEED_LONG_JOIN)
+					bw1 = qlen_g > tlen_g ? qlen_g : tlen_g;
+				if (qlen_g > 0 && tlen_g > 0 && tlen_g <= 1024 &&
+				    (opt->max_sw_mat <= 0 || (int64_t)qlen_g * tlen_g <= opt->max_sw_mat) &&
+				    (int64_t)qlen_g * tlen_g >= 65536) {
+					const uint8_t *qseq;
+					if (tlen_g > tseq_cap) {
+						tseq_cap = tlen_g + 4096;
+						tseq_tmp = (uint8_t*)realloc(tseq_tmp, (size_t)tseq_cap);
+					}
+					if (opt->flag & MM_F_QSTRAND) {
+						qseq = &qseq0[0][qs];
+						mm_idx_getseq2(mi, rev, rid, rs, re, tseq_tmp);
+					} else {
+						qseq = &qseq0[rev][qs];
+						mm_idx_getseq(mi, rid, rs, re, tseq_tmp);
+					}
+					mm_metal_gap_pool_push(pool, i, qseq, qlen_g, tseq_tmp, tlen_g,
+					                       bw1, opt->zdrop, -1, ksw_flag | KSW_EZ_APPROX_MAX);
+				}
+				rs = re, qs = qe;
+			}
+		}
+		pc->n_gaps = (int32_t)pool->n_tasks - pc->gap_off;
+	}
+	free(tseq_tmp);
+}
+
+typedef struct {
+	const mm_mapopt_t *opt;
+	const mm_metal_gap_pool_t *pool;
+	const uint32_t *task_ids;
+	ksw_extz_t *ez;
+	int8_t mat[25];
+} cpu_ksw2_ctx_t;
+
+static void cpu_ksw2_worker(void *_data, long i, int tid)
+{
+	cpu_ksw2_ctx_t *ctx = (cpu_ksw2_ctx_t*)_data;
+	uint32_t idx = ctx->task_ids[i];
+	const mm_metal_gap_task_t *tk = &ctx->pool->tasks[idx];
+	(void)tid;
+	ksw_extd2_sse(0, tk->qlen, ctx->pool->q_buf + tk->q_off,
+	              tk->tlen, ctx->pool->t_buf + tk->t_off,
+	              5, ctx->mat, ctx->opt->q, ctx->opt->e, ctx->opt->q2, ctx->opt->e2,
+	              tk->w, tk->zdrop, tk->end_bonus, tk->flag, &ctx->ez[idx]);
+}
+
+static uint64_t est_task_work(const mm_metal_gap_task_t *tk)
+{
+	int32_t w = (tk->w < 0) ? (tk->tlen > tk->qlen ? tk->tlen : tk->qlen) : tk->w;
+	int32_t mn = tk->qlen < tk->tlen ? tk->qlen : tk->tlen;
+	int32_t band = mn < (w + 1) ? mn : (w + 1);
+	return (uint64_t)(tk->qlen + tk->tlen) * (uint64_t)band;
+}
+
+static uint64_t est_task_pbytes(const mm_metal_gap_task_t *tk)
+{
+	int32_t w = (tk->w < 0) ? (tk->tlen > tk->qlen ? tk->tlen : tk->qlen) : tk->w;
+	int32_t n_col = tk->qlen < tk->tlen ? tk->qlen : tk->tlen;
+	n_col = ((n_col < w + 1 ? n_col : w + 1) + 15) / 16 + 1;
+	return (uint64_t)(tk->qlen + tk->tlen - 1) * (uint64_t)(n_col * 16);
+}
+
+static int run_bucket_hetero(const mm_mapopt_t *opt, int n_threads,
+                             const mm_metal_gap_pool_t *pool,
+                             const int8_t mat[25],
+                             const uint32_t *ids, uint32_t n_ids,
+                             int is_dev, ksw_extz_t *ez,
+                             double *gpu_ms_acc, double *bt_ms_acc,
+                             uint32_t *n_gpu_out, uint32_t *n_cpu_out)
+{
+	if (n_ids == 0) return 0;
+
+	/* Select GPU work share based on CPU thread count */
+	double gpu_frac;
+	if (n_threads <= 1)      gpu_frac = is_dev ? 0.80 : 0.85;
+	else if (n_threads == 2) gpu_frac = is_dev ? 0.68 : 0.72;
+	else if (n_threads <= 4) gpu_frac = is_dev ? 0.55 : 0.58;
+	else                     gpu_frac = is_dev ? 0.42 : 0.45;
+
+	/* If very few tasks, just run on CPU */
+	if (n_ids < 8) gpu_frac = 0.0;
+
+	uint64_t total_work = 0;
+	for (uint32_t i = 0; i < n_ids; ++i)
+		total_work += est_task_work(&pool->tasks[ids[i]]);
+
+	uint32_t *gpu_ids = (uint32_t*)malloc((size_t)n_ids * sizeof(uint32_t));
+	uint32_t *cpu_ids = (uint32_t*)malloc((size_t)n_ids * sizeof(uint32_t));
+	uint32_t n_gpu = 0, n_cpu = 0;
+	uint64_t gpu_work = 0, gpu_target = (uint64_t)((double)total_work * gpu_frac);
+
+	for (uint32_t i = 0; i < n_ids; ++i) {
+		uint64_t wk = est_task_work(&pool->tasks[ids[i]]);
+		if (gpu_work < gpu_target) {
+			gpu_ids[n_gpu++] = ids[i];
+			gpu_work += wk;
+		} else {
+			cpu_ids[n_cpu++] = ids[i];
+		}
+	}
+	*n_gpu_out += n_gpu;
+	*n_cpu_out += n_cpu;
+
+	cpu_ksw2_ctx_t cpu_ctx;
+	cpu_ctx.opt = opt;
+	cpu_ctx.pool = pool;
+	cpu_ctx.ez = ez;
+	memcpy(cpu_ctx.mat, mat, 25);
+
+	if (n_gpu == 0) {
+		cpu_ctx.task_ids = cpu_ids;
+		kt_for(n_threads, cpu_ksw2_worker, &cpu_ctx, (long)n_cpu);
+		free(gpu_ids);
+		free(cpu_ids);
+		return 0;
+	}
+
+	const uint64_t max_chunk_p = 384ULL * 1024ULL * 1024ULL;
+	const uint32_t max_chunk_n = is_dev ? 32u : 2048u;
+
+	/* Reusable chunk staging buffers */
+	mm2_metal_ksw2_task_t *mtasks = (mm2_metal_ksw2_task_t*)malloc((size_t)max_chunk_n * sizeof(mm2_metal_ksw2_task_t));
+	ksw_extz_t *ez_chunk = (ksw_extz_t*)malloc((size_t)max_chunk_n * sizeof(ksw_extz_t));
+	uint8_t *q_chunk = 0, *t_chunk = 0;
+	size_t q_cap = 0, t_cap = 0;
+
+	uint32_t g_pos = 0, c_pos = 0;
+	uint64_t g_work_done = 0;
+
+	while (g_pos < n_gpu) {
+		uint32_t cnt = 0;
+		uint64_t p_sum = 0, chunk_work = 0;
+		size_t q_bytes = 0, t_bytes = 0;
+
+		while (g_pos + cnt < n_gpu && cnt < max_chunk_n) {
+			const mm_metal_gap_task_t *tk = &pool->tasks[gpu_ids[g_pos + cnt]];
+			uint64_t pb = est_task_pbytes(tk);
+			if (cnt > 0 && p_sum + pb > max_chunk_p) break;
+			p_sum += pb;
+			q_bytes += (size_t)tk->qlen;
+			t_bytes += (size_t)tk->tlen;
+			chunk_work += est_task_work(tk);
+			cnt++;
+		}
+
+		if (q_bytes > q_cap) { q_cap = q_bytes + 4096; q_chunk = (uint8_t*)realloc(q_chunk, q_cap); }
+		if (t_bytes > t_cap) { t_cap = t_bytes + 4096; t_chunk = (uint8_t*)realloc(t_chunk, t_cap); }
+
+		size_t q_off = 0, t_off = 0;
+		for (uint32_t k = 0; k < cnt; ++k) {
+			const mm_metal_gap_task_t *tk = &pool->tasks[gpu_ids[g_pos + k]];
+			mm2_metal_ksw2_task_t *mt = &mtasks[k];
+			memset(mt, 0, sizeof(*mt));
+			mt->q_off     = (uint32_t)q_off;
+			mt->t_off     = (uint32_t)t_off;
+			mt->qlen      = tk->qlen;
+			mt->tlen      = tk->tlen;
+			mt->w         = tk->w;
+			mt->zdrop     = tk->zdrop;
+			mt->end_bonus = tk->end_bonus;
+			mt->flag      = tk->flag;
+			mt->q         = opt->q;
+			mt->e         = opt->e;
+			mt->q2        = opt->q2;
+			mt->e2        = opt->e2;
+			mt->m         = 5;
+			memcpy(mt->mat, mat, 25);
+			memcpy(q_chunk + q_off, pool->q_buf + tk->q_off, (size_t)tk->qlen);
+			memcpy(t_chunk + t_off, pool->t_buf + tk->t_off, (size_t)tk->tlen);
+			q_off += (size_t)tk->qlen;
+			t_off += (size_t)tk->tlen;
+			memset(&ez_chunk[k], 0, sizeof(ksw_extz_t));
+		}
+
+		/* 1. Submit Metal GPU chunk asynchronously */
+		mm2_metal_ksw2_req_t req;
+		int rc = mm2_metal_ksw2_submit(cnt, mtasks, q_chunk, q_off, t_chunk, t_off, &req);
+		if (rc != 0) {
+			/* Fallback to CPU for this chunk */
+			cpu_ctx.task_ids = gpu_ids + g_pos;
+			kt_for(n_threads, cpu_ksw2_worker, &cpu_ctx, (long)cnt);
+			g_pos += cnt;
+			g_work_done += chunk_work;
+			continue;
+		}
+
+		/* 2. Concurrently run proportional slice of CPU tasks while GPU executes! */
+		g_work_done += chunk_work;
+		uint32_t c_end;
+		if (g_pos + cnt >= n_gpu) {
+			c_end = n_cpu;
+		} else {
+			double frac = gpu_work > 0 ? (double)g_work_done / (double)gpu_work : 1.0;
+			c_end = (uint32_t)(frac * (double)n_cpu + 0.5);
+			if (c_end > n_cpu) c_end = n_cpu;
+		}
+		if (c_end > c_pos) {
+			cpu_ctx.task_ids = cpu_ids + c_pos;
+			kt_for(n_threads, cpu_ksw2_worker, &cpu_ctx, (long)(c_end - c_pos));
+			c_pos = c_end;
+		}
+
+		/* 3. Wait for Metal GPU chunk + run zero-copy CPU CIGAR backtrack */
+		double gms = 0.0, bms = 0.0;
+		rc = mm2_metal_ksw2_wait(&req, n_threads, ez_chunk, &gms, &bms);
+		*gpu_ms_acc += gms;
+		*bt_ms_acc += bms;
+		if (rc != 0) {
+			cpu_ctx.task_ids = gpu_ids + g_pos;
+			kt_for(n_threads, cpu_ksw2_worker, &cpu_ctx, (long)cnt);
+		} else {
+			for (uint32_t k = 0; k < cnt; ++k)
+				ez[gpu_ids[g_pos + k]] = ez_chunk[k];
+		}
+		g_pos += cnt;
+	}
+
+	if (c_pos < n_cpu) {
+		cpu_ctx.task_ids = cpu_ids + c_pos;
+		kt_for(n_threads, cpu_ksw2_worker, &cpu_ctx, (long)(n_cpu - c_pos));
+	}
+
+	free(q_chunk);
+	free(t_chunk);
+	free(ez_chunk);
+	free(mtasks);
+	free(gpu_ids);
+	free(cpu_ids);
+	return 0;
+}
+
+int mm_metal_run_ksw2_hetero(const mm_mapopt_t *opt, int n_threads,
+                             mm_metal_gap_pool_t *pool, ksw_extz_t **ez_out)
+{
+	*ez_out = 0;
+	if (!pool || pool->n_tasks < 1024) return 0;
+
+	uint64_t total_cells = 0;
+	for (uint32_t i = 0; i < pool->n_tasks; ++i) {
+		const mm_metal_gap_task_t *tk = &pool->tasks[i];
+		total_cells += (uint64_t)tk->qlen * (uint64_t)tk->tlen;
+	}
+	if (total_cells < 100000000ULL) return 0;
+
+	double t0 = metal_now_sec();
+	if (mm2_metal_ksw2_init(NULL) != 0) return 0;
+
+	int8_t mat[25];
+	ksw_gen_ts_mat(5, mat, opt->a, opt->b, opt->transition, opt->sc_ambi);
+
+	ksw_extz_t *ez = (ksw_extz_t*)calloc(pool->n_tasks, sizeof(ksw_extz_t));
+	uint32_t *sram_ids = (uint32_t*)malloc((size_t)pool->n_tasks * sizeof(uint32_t));
+	for (uint32_t i = 0; i < pool->n_tasks; ++i) sram_ids[i] = i;
+
+	double gpu_ms = 0.0, bt_ms = 0.0;
+	uint32_t n_gpu = 0, n_cpu = 0;
+	run_bucket_hetero(opt, n_threads, pool, mat, sram_ids, pool->n_tasks, 0, ez, &gpu_ms, &bt_ms, &n_gpu, &n_cpu);
+
+	free(sram_ids);
+
+	if (getenv("MM2_METAL_STATS")) {
+		fprintf(stderr, "[METAL KSW2 HETERO] tasks=%u (sram=%u | gpu=%u cpu=%u) wall=%.2fms gpu=%.2fms bt=%.2fms\n",
+		        pool->n_tasks, pool->n_tasks, n_gpu, n_cpu,
+		        (metal_now_sec() - t0) * 1000.0, gpu_ms, bt_ms);
+	}
+	*ez_out = ez;
+	return 1;
+}
+
+mm_reg1_t *mm_align_skeleton_metal(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi,
+                                   int qlen, const char *qstr, int *n_regs_, mm_reg1_t *regs,
+                                   mm128_t *a, const mm_metal_read_pre_t *pre,
+                                   const mm_metal_gap_task_t *gap_tasks,
+                                   const ksw_extz_t *ez_cache)
+{
+	int32_t i, n_regs = *n_regs_, n_a;
+	uint8_t *qseq0[2];
+	ksw_extz_t ez;
+	int32_t orig_c = 0, pending_splits = 0;
+
+	(void)qstr;
+	qseq0[0] = pre->qseq0_buf;
+	qseq0[1] = pre->qseq0_buf + qlen;
+	n_a = pre->n_a;
+	memset(&ez, 0, sizeof(ksw_extz_t));
+
+	for (i = 0; i < n_regs; ++i) {
+		mm_reg1_t r2;
+		const mm_metal_chain_pre_t *pre_c = 0;
+		if (pending_splits > 0) {
+			--pending_splits;
+		} else if (orig_c < pre->n_regs) {
+			pre_c = &pre->chains[orig_c++];
+		}
+		mm_align1_core(km, opt, mi, qlen, qseq0, &regs[i], &r2, n_a, a, &ez, opt->flag,
+		               pre_c, gap_tasks, ez_cache);
+		if (r2.cnt > 0) {
+			regs = mm_insert_reg(&r2, i, &n_regs, regs);
+			++pending_splits;
+		}
+		if (i > 0 && regs[i].split_inv && !(opt->flag & MM_F_NO_INV)) {
+			if (mm_align1_inv(km, opt, mi, qlen, qseq0, &regs[i-1], &regs[i], &r2, &ez)) {
+				regs = mm_insert_reg(&r2, i, &n_regs, regs);
+				++i;
+			}
+		}
+	}
+	*n_regs_ = n_regs;
+	kfree(km, ez.cigar);
+	mm_filter_regs(opt, qlen, n_regs_, regs);
+	if (!(opt->flag&(MM_F_SR|MM_F_SR_RNA|MM_F_ALL_CHAINS)) && !opt->split_prefix && qlen >= opt->rank_min_len) {
+		mm_update_dp_max(qlen, *n_regs_, regs, opt->rank_frac, opt->a, opt->b);
+		mm_filter_regs(opt, qlen, n_regs_, regs);
+	}
+	mm_hit_sort(km, n_regs_, regs, opt->alt_drop);
+	return regs;
+}
+#endif

@@ -2,6 +2,16 @@
 #include <stdio.h>
 #include <assert.h>
 #include "ksw2.h"
+#ifdef MM2_WFA2
+#include "verified_fast/wfa2/ksw2_wfa2.h"
+#endif
+#if defined(MM2_SME2) && defined(__aarch64__)
+void ksw_extd2_sme2(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat,
+				    int8_t q, int8_t e, int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez);
+#elif defined(MM2_NEON_PAD2X) && defined(__aarch64__) && defined(__ARM_NEON)
+void ksw_extd2_neon_pad2x(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat,
+				          int8_t q, int8_t e, int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez);
+#endif
 
 #ifdef __SSE2__
 #ifdef USE_SIMDE
@@ -28,6 +38,129 @@
 #endif
 #endif
 
+#ifdef MM2_ADAPTIVE_BAND
+#include <limits.h>
+#ifdef MM2_ADAPTIVE_BAND_STATS
+#include <stdatomic.h>
+static _Atomic uint64_t g_ab_calls_total = 0;
+static _Atomic uint64_t g_ab_calls_bypass = 0;
+static _Atomic uint64_t g_ab_cert_try1 = 0;
+static _Atomic uint64_t g_ab_cert_tryN = 0;
+static _Atomic uint64_t g_ab_fallback_full = 0;
+static _Atomic uint64_t g_ab_global_calls = 0;
+static _Atomic uint64_t g_ab_extz_calls = 0;
+static _Atomic uint64_t g_ab_cells_full_est = 0;
+static _Atomic uint64_t g_ab_cells_used_est = 0;
+static _Atomic uint64_t g_ab_fb_global_cells = 0;
+static _Atomic uint64_t g_ab_fb_extz_cells = 0;
+static _Atomic uint64_t g_ab_byp_cells = 0;
+static _Atomic uint64_t g_ab_vec_gapprox = 0;
+static _Atomic uint64_t g_ab_vec_gexact = 0;
+static _Atomic uint64_t g_ab_vec_extz = 0;
+__attribute__((destructor))
+static void ksw_ab_print_stats(void) {
+	uint64_t tot = atomic_load(&g_ab_calls_total);
+	if (tot == 0) return;
+	uint64_t byp = atomic_load(&g_ab_calls_bypass);
+	uint64_t t1  = atomic_load(&g_ab_cert_try1);
+	uint64_t tN  = atomic_load(&g_ab_cert_tryN);
+	uint64_t fb  = atomic_load(&g_ab_fallback_full);
+	uint64_t gc  = atomic_load(&g_ab_global_calls);
+	uint64_t ec  = atomic_load(&g_ab_extz_calls);
+	uint64_t cf  = atomic_load(&g_ab_cells_full_est);
+	uint64_t cu  = atomic_load(&g_ab_cells_used_est);
+	uint64_t tried = t1 + tN + fb;
+	fprintf(stderr, "[AB_STATS] total=%llu bypass=%llu (byp_cells=%.2fM) tried=%llu (global=%llu extz=%llu) "
+	                "try1=%llu (%.1f%%) tryN=%llu (%.1f%%) fallback=%llu (%.1f%%, g_fb=%.2fM e_fb=%.2fM) "
+	                "cells_est=%.2fM/%.2fM (%.2fx reduction)\n"
+	                "[AB_VECS]  g_approx=%.2fM g_exact=%.2fM extz=%.2fM (total_cells=%.2fM)\n",
+	        (unsigned long long)tot, (unsigned long long)byp, atomic_load(&g_ab_byp_cells) / 1e6,
+	        (unsigned long long)tried, (unsigned long long)gc, (unsigned long long)ec,
+	        (unsigned long long)t1, tried ? 100.0 * t1 / tried : 0.0,
+	        (unsigned long long)tN, tried ? 100.0 * tN / tried : 0.0,
+	        (unsigned long long)fb, tried ? 100.0 * fb / tried : 0.0,
+	        atomic_load(&g_ab_fb_global_cells) / 1e6, atomic_load(&g_ab_fb_extz_cells) / 1e6,
+	        cu / 1e6, cf / 1e6, cu ? (double)cf / (double)cu : 1.0,
+	        atomic_load(&g_ab_vec_gapprox) / 1e6, atomic_load(&g_ab_vec_gexact) / 1e6,
+	        atomic_load(&g_ab_vec_extz) / 1e6,
+	        16.0 * (atomic_load(&g_ab_vec_gapprox) + atomic_load(&g_ab_vec_gexact) + atomic_load(&g_ab_vec_extz)) / 1e6);
+}
+#endif
+
+static inline int64_t ksw_ab_gap_pen(int64_t k, int64_t q, int64_t e, int64_t q2, int64_t e2)
+{
+	int64_t p1 = q + k * e;
+	int64_t p2 = q2 + k * e2;
+	return p1 < p2 ? p1 : p2;
+}
+
+static inline int64_t ksw_ab_ub_global(int64_t max_sc, int64_t q, int64_t e, int64_t q2, int64_t e2,
+                                       int64_t tlen, int64_t qlen, int64_t w0)
+{
+	int64_t d_exit = w0 + 1;
+	int64_t g_exit = ksw_ab_gap_pen(d_exit, q, e, q2, e2);
+	int64_t ub_r = INT64_MIN, ub_l = INT64_MIN;
+	if (d_exit <= tlen) {
+		int64_t i_min = d_exit - (tlen - qlen);
+		ub_r = max_sc * (tlen - d_exit) - g_exit - ksw_ab_gap_pen(i_min, q, e, q2, e2);
+	}
+	if (d_exit <= qlen) {
+		int64_t d_min = d_exit - (qlen - tlen);
+		ub_l = max_sc * (qlen - d_exit) - g_exit - ksw_ab_gap_pen(d_min, q, e, q2, e2);
+	}
+	return ub_r > ub_l ? ub_r : ub_l;
+}
+
+static inline int64_t ksw_ab_ub_mqe(int64_t max_sc, int64_t q, int64_t e, int64_t q2, int64_t e2,
+                                    int64_t tlen, int64_t qlen, int64_t w0)
+{
+	int64_t d_exit = w0 + 1;
+	int64_t g_exit = ksw_ab_gap_pen(d_exit, q, e, q2, e2);
+	int64_t ub_r = INT64_MIN, ub_l = INT64_MIN;
+	if (d_exit <= tlen) {
+		int64_t m_r = qlen < (tlen - d_exit) ? qlen : (tlen - d_exit);
+		ub_r = max_sc * m_r - g_exit;
+	}
+	if (d_exit <= qlen) {
+		int64_t m_l = qlen - d_exit;
+		ub_l = max_sc * m_l - g_exit;
+	}
+	return ub_r > ub_l ? ub_r : ub_l;
+}
+
+static inline int ksw_ab_next_w_global(int64_t score, int64_t max_sc, int64_t q, int64_t e, int64_t q2, int64_t e2,
+                                       int64_t tlen, int64_t qlen, int w_lo, int w_hi)
+{
+	int lo = w_lo, hi = w_hi;
+	while (lo < hi) {
+		int mid = lo + ((hi - lo) >> 1);
+		if (ksw_ab_ub_global(max_sc, q, e, q2, e2, tlen, qlen, mid) < score)
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+	return lo;
+}
+
+static inline int ksw_ab_next_w_anti(int64_t max_H, int64_t r, int64_t max_sc, int64_t q, int64_t e, int64_t q2, int64_t e2,
+                                     int w_lo, int w_hi)
+{
+	int lo = w_lo, hi = w_hi;
+	while (lo < hi) {
+		int mid = lo + ((hi - lo) >> 1);
+		int64_t ub = r >= mid - 1 ? max_sc * ((r + 1 - mid) >> 1) - ksw_ab_gap_pen((int64_t)mid + 1, q, e, q2, e2) : INT64_MIN;
+		if (ub < max_H)
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+	return lo;
+}
+
+static void ksw_extd2_sse_core(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat,
+				   int8_t q, int8_t e, int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez,
+				   int check_anti_ub, int *anti_ok_out, int *fail_r_out, int32_t *fail_H_out)
+#else
 #ifdef KSW_CPU_DISPATCH
 #ifdef __SSE4_1__
 void ksw_extd2_sse41(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat,
@@ -40,6 +173,7 @@ void ksw_extd2_sse2(void *km, int qlen, const uint8_t *query, int tlen, const ui
 void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat,
 				   int8_t q, int8_t e, int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez)
 #endif // ~KSW_CPU_DISPATCH
+#endif // ~MM2_ADAPTIVE_BAND
 {
 #if defined(MM2_VERIFIED_NEON) && defined(__aarch64__) && defined(__ARM_NEON)
 #define __dp_code_block1 \
@@ -91,6 +225,10 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	b2= _mm_sub_epi8(b2, tmp);
 
 	int r, t, qe = q + e, n_col_, *off = 0, *off_end = 0, tlen_, qlen_, last_st, last_en, wl, wr, max_sc, min_sc, long_thres, long_diff;
+#ifdef MM2_ADAPTIVE_BAND
+	int anti_ok = 1;
+	int64_t anti_gap_pen = 0;
+#endif
 	int with_cigar = !(flag&KSW_EZ_SCORE_ONLY), approx_max = !!(flag&KSW_EZ_APPROX_MAX);
 	int32_t *H = 0, H0 = 0, last_H0_t = 0;
 	uint8_t *qr, *sf, *mem, *mem2 = 0;
@@ -99,6 +237,32 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 
 	ksw_reset_extz(ez);
 	if (m <= 1 || qlen <= 0 || tlen <= 0) return;
+
+#if defined(MM2_SME2) && defined(__aarch64__)
+#ifdef MM2_ADAPTIVE_BAND
+	if (!anti_ok_out)
+#endif
+	{
+		int eff_w = qlen < tlen ? qlen : tlen;
+		if (w >= 0 && w + 1 < eff_w) eff_w = w + 1;
+		if (eff_w >= 64) {
+			ksw_extd2_sme2(km, qlen, query, tlen, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag, ez);
+			return;
+		}
+	}
+#elif defined(MM2_NEON_PAD2X) && defined(__aarch64__) && defined(__ARM_NEON)
+#ifdef MM2_ADAPTIVE_BAND
+	if (!anti_ok_out)
+#endif
+	{
+		int eff_w = qlen < tlen ? qlen : tlen;
+		if (w >= 0 && w + 1 < eff_w) eff_w = w + 1;
+		if (eff_w >= 48) {
+			ksw_extd2_neon_pad2x(km, qlen, query, tlen, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag, ez);
+			return;
+		}
+	}
+#endif
 
 	if (q2 + e2 < q + e) t = q, q = q2, q2 = t, t = e, e = e2, e2 = t; // make sure q+e no larger than q2+e2
 
@@ -152,6 +316,9 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 
 	for (t = 0; t < qlen; ++t) qr[t] = query[qlen - 1 - t];
 	memcpy(sf, target, tlen);
+#ifdef MM2_ADAPTIVE_BAND
+	if (check_anti_ub) anti_gap_pen = ksw_ab_gap_pen((int64_t)w + 1, q, e, q2, e2);
+#endif
 
 	for (r = 0, last_st = last_en = -1; r < qlen + tlen - 1; ++r) {
 		int st = 0, en = tlen - 1, st0, en0, st_, en_;
@@ -219,6 +386,11 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 #endif
 		st_ = st / 16, en_ = en / 16;
 		assert(en_ - st_ + 1 <= n_col_);
+#ifdef MM2_ADAPTIVE_BAND_STATS
+		if (flag & KSW_EZ_EXTZ_ONLY) atomic_fetch_add(&g_ab_vec_extz, (uint64_t)(en_ - st_ + 1));
+		else if (approx_max)         atomic_fetch_add(&g_ab_vec_gapprox, (uint64_t)(en_ - st_ + 1));
+		else                         atomic_fetch_add(&g_ab_vec_gexact, (uint64_t)(en_ - st_ + 1));
+#endif
 		if (!with_cigar) { // score only
 			for (t = st_; t <= en_; ++t) {
 				__m128i z, a, b, a2, b2, xt1, x2t1, vt1, ut, tmp;
@@ -471,6 +643,17 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 #endif
 			} else H[0] = v8[0] - qe, max_H = H[0], max_t = 0; // special casing r==0
 			// update ez
+#ifdef MM2_ADAPTIVE_BAND
+			if (check_anti_ub && r >= w - 1) {
+				int64_t ub_r = (int64_t)max_sc * ((int64_t)(r + 1 - w) >> 1) - anti_gap_pen;
+				if ((int64_t)max_H <= ub_r) {
+					anti_ok = 0;
+					if (fail_r_out) *fail_r_out = r;
+					if (fail_H_out) *fail_H_out = max_H;
+					break;
+				}
+			}
+#endif
 			if (en0 == tlen - 1 && H[en0] > ez->mte)
 				ez->mte = H[en0], ez->mte_q = r - en0;
 			if (r - st0 == qlen - 1 && H[st0] > ez->mqe)
@@ -502,6 +685,9 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 	if (!approx_max) kfree(km, H);
 	if (with_cigar) { // backtrack
 		int rev_cigar = !!(flag & KSW_EZ_REV_CIGAR);
+#ifdef MM2_ADAPTIVE_BAND
+		if (anti_ok) {
+#endif
 		if (!ez->zdropped && !(flag&KSW_EZ_EXTZ_ONLY)) {
 			ksw_backtrack(km, 1, rev_cigar, 0, (uint8_t*)p, off, off_end, n_col_*16, tlen-1, qlen-1, &ez->m_cigar, &ez->n_cigar, &ez->cigar);
 		} else if (!ez->zdropped && (flag&KSW_EZ_EXTZ_ONLY) && ez->mqe + end_bonus > (int)ez->max) {
@@ -510,7 +696,184 @@ void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uin
 		} else if (ez->max_t >= 0 && ez->max_q >= 0) {
 			ksw_backtrack(km, 1, rev_cigar, 0, (uint8_t*)p, off, off_end, n_col_*16, ez->max_t, ez->max_q, &ez->m_cigar, &ez->n_cigar, &ez->cigar);
 		}
+#ifdef MM2_ADAPTIVE_BAND
+		}
+#endif
 		kfree(km, mem2); kfree(km, off);
 	}
+#ifdef MM2_ADAPTIVE_BAND
+	if (anti_ok_out) *anti_ok_out = anti_ok;
+#endif
 }
+
+#ifdef MM2_ADAPTIVE_BAND
+#ifdef KSW_CPU_DISPATCH
+#ifdef __SSE4_1__
+void ksw_extd2_sse41(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat,
+				   int8_t q, int8_t e, int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez)
+#else
+void ksw_extd2_sse2(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat,
+				   int8_t q, int8_t e, int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez)
+#endif
+#else
+void ksw_extd2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat,
+				   int8_t q, int8_t e, int8_t q2, int8_t e2, int w, int zdrop, int end_bonus, int flag, ksw_extz_t *ez)
+#endif
+{
+	int max_len = tlen > qlen ? tlen : qlen;
+	int diff = tlen > qlen ? tlen - qlen : qlen - tlen;
+	int w_full = w < 0 ? max_len : w;
+	int w_eff = w_full < max_len - 1 ? w_full : max_len - 1;
+	int is_extz = !!(flag & KSW_EZ_EXTZ_ONLY);
+	int approx_max = !!(flag & KSW_EZ_APPROX_MAX);
+	int approx_drop = !!(flag & KSW_EZ_APPROX_DROP);
+	int max_sc, i;
+
+#ifdef MM2_WFA2
+	if (ksw_extd2_wfa2(km, qlen, query, tlen, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag, ez))
+		return;
+#endif
+#ifdef MM2_ADAPTIVE_BAND_STATS
+	atomic_fetch_add(&g_ab_calls_total, 1);
+#endif
+
+	if (m <= 1 || qlen <= 0 || tlen <= 0 || q < 0 || e <= 0 || q2 < 0 || e2 <= 0 ||
+	    (approx_max && approx_drop) || w_eff <= 64) {
+#ifdef MM2_ADAPTIVE_BAND_STATS
+		atomic_fetch_add(&g_ab_calls_bypass, 1);
+		atomic_fetch_add(&g_ab_byp_cells, (uint64_t)(qlen + tlen) * (uint64_t)(w_eff + 1));
+#endif
+		ksw_extd2_sse_core(km, qlen, query, tlen, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag, ez, 0, 0, 0, 0);
+		return;
+	}
+	for (i = 1, max_sc = mat[0]; i < (int)m * (int)m; ++i)
+		if (mat[i] > max_sc) max_sc = mat[i];
+	if (max_sc <= 0) {
+#ifdef MM2_ADAPTIVE_BAND_STATS
+		atomic_fetch_add(&g_ab_calls_bypass, 1);
+		atomic_fetch_add(&g_ab_byp_cells, (uint64_t)(qlen + tlen) * (uint64_t)(w_eff + 1));
+#endif
+		ksw_extd2_sse_core(km, qlen, query, tlen, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag, ez, 0, 0, 0, 0);
+		return;
+	}
+
+	int base = is_extz ? 0 : diff;
+	int pad = 32;
+	int w0 = base + pad;
+	if (w0 * 2 >= w_eff) {
+#ifdef MM2_ADAPTIVE_BAND_STATS
+		atomic_fetch_add(&g_ab_calls_bypass, 1);
+		atomic_fetch_add(&g_ab_byp_cells, (uint64_t)(qlen + tlen) * (uint64_t)(w_eff + 1));
+#endif
+		ksw_extd2_sse_core(km, qlen, query, tlen, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag, ez, 0, 0, 0, 0);
+		return;
+	}
+
+#ifdef MM2_ADAPTIVE_BAND_STATS
+	if (is_extz) atomic_fetch_add(&g_ab_extz_calls, 1);
+	else         atomic_fetch_add(&g_ab_global_calls, 1);
+	atomic_fetch_add(&g_ab_cells_full_est, (uint64_t)(qlen + tlen) * (uint64_t)(w_eff + 1));
+#endif
+
+	int need_anti = is_extz || (!approx_max && zdrop >= 0);
+#ifdef MM2_ADAPTIVE_BAND_STATS
+	int try_idx = 0;
+#endif
+	int w_limit = (!is_extz && !need_anti) ? (w_eff * 7) / 8 : (w_eff >> 1);
+	/* For large global approx-max gap-fills (max_len >= 512), probe with
+	 * KSW_EZ_SCORE_ONLY first so we never allocate/write the backtrack matrix p[]
+	 * until we know the exact certifying band width w_cert. */
+	int want_cigar = !(flag & KSW_EZ_SCORE_ONLY);
+	int probe_score_only = (want_cigar && !is_extz && !need_anti && max_len >= 512);
+	while (w0 <= w_limit) {
+		int anti_ok = 1, fail_r = 0;
+		int32_t fail_H = 0;
+		int cur_flag = probe_score_only ? (flag | KSW_EZ_SCORE_ONLY) : flag;
+#ifdef MM2_ADAPTIVE_BAND_STATS
+		++try_idx;
+		atomic_fetch_add(&g_ab_cells_used_est, (uint64_t)(qlen + tlen) * (uint64_t)(w0 + 1));
+#endif
+		ksw_extd2_sse_core(km, qlen, query, tlen, target, m, mat, q, e, q2, e2, w0, zdrop, end_bonus, cur_flag, ez,
+		                   need_anti, &anti_ok, &fail_r, &fail_H);
+
+		int certified = 0;
+		if (!is_extz) {
+			if (!need_anti) {
+				if (!ez->zdropped) {
+					int64_t ub = ksw_ab_ub_global(max_sc, q, e, q2, e2, tlen, qlen, w0);
+					if ((int64_t)ez->score > ub) certified = 1;
+				}
+			} else if (anti_ok) {
+				if (ez->zdropped) {
+					certified = 1;
+				} else {
+					int64_t ub = ksw_ab_ub_global(max_sc, q, e, q2, e2, tlen, qlen, w0);
+					if ((int64_t)ez->score > ub) certified = 1;
+				}
+			}
+		} else {
+			if (anti_ok) {
+				if (ez->zdropped) {
+					certified = 1;
+				} else {
+					int64_t ub_mqe = ksw_ab_ub_mqe(max_sc, q, e, q2, e2, tlen, qlen, w0);
+					if (ez->mqe + end_bonus > (int)ez->max) {
+						if ((int64_t)ez->mqe > ub_mqe) certified = 1;
+					} else {
+						if (ub_mqe + (int64_t)end_bonus <= (int64_t)ez->max) certified = 1;
+					}
+				}
+			}
+		}
+
+		if (certified) {
+			if (probe_score_only) {
+				/* Certified on a score-only probe: re-run at this exact tight w0 with CIGAR */
+				ksw_extd2_sse_core(km, qlen, query, tlen, target, m, mat, q, e, q2, e2, w0, zdrop, end_bonus, flag, ez, 0, 0, 0, 0);
+			}
+#ifdef MM2_ADAPTIVE_BAND_STATS
+			if (try_idx == 1) atomic_fetch_add(&g_ab_cert_try1, 1);
+			else              atomic_fetch_add(&g_ab_cert_tryN, 1);
+#endif
+			return;
+		}
+
+		/* Compute smart next band width:
+		 * If global score > 0 and w_cert <= w_limit, w0 already enclosed the true
+		 * alignment, so jump directly to w_cert (guaranteed to certify on next try)
+		 * and enable CIGAR immediately.
+		 * Otherwise cap jump to 4x pad so a misaligned narrow-band score (e.g. from
+		 * an SV larger than w0) doesn't jump prematurely to w_full before enclosing the SV. */
+		int w_cap = base + pad * 4;
+		int w_next = w_cap;
+		if (!is_extz && (!need_anti || anti_ok) && !ez->zdropped) {
+			int w_cert = ksw_ab_next_w_global(ez->score, max_sc, q, e, q2, e2, tlen, qlen, w0 + 1, w_eff);
+			if (ez->score > 0 && w_cert <= w_limit) {
+				w_next = w_cert;
+				probe_score_only = 0; /* next pass is expected to certify: compute CIGAR directly */
+			} else if (w_cert > w0 && w_cert < w_next) {
+				w_next = w_cert;
+			}
+		} else if (need_anti && !anti_ok) {
+			int w_anti = ksw_ab_next_w_anti(fail_H, fail_r, max_sc, q, e, q2, e2, w0 + 1, w_eff);
+			int w_quad = base + pad * 4;
+			w_next = w_anti > w_quad ? w_anti : w_quad;
+		}
+		if (w_next <= w0) w_next = w0 + 32;
+		w0 = w_next;
+		pad = w0 - base;
+	}
+
+#ifdef MM2_ADAPTIVE_BAND_STATS
+	atomic_fetch_add(&g_ab_fallback_full, 1);
+	{
+		uint64_t c = (uint64_t)(qlen + tlen) * (uint64_t)(w_eff + 1);
+		atomic_fetch_add(&g_ab_cells_used_est, c);
+		if (is_extz) atomic_fetch_add(&g_ab_fb_extz_cells, c);
+		else         atomic_fetch_add(&g_ab_fb_global_cells, c);
+	}
+#endif
+	ksw_extd2_sse_core(km, qlen, query, tlen, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag, ez, 0, 0, 0, 0);
+}
+#endif // ~MM2_ADAPTIVE_BAND
 #endif // __SSE2__

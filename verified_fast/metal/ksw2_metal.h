@@ -54,8 +54,34 @@ int mm2_metal_ksw2_init(const char *shader_path);
 /* Query GPU device name (e.g. "Apple M5 Pro") */
 const char *mm2_metal_ksw2_device_name(void);
 
+/* Async handle for overlapped heterogeneous CPU + Metal GPU execution */
+typedef struct {
+	uint32_t n_tasks;
+	int      any_cigar;
+	int      active;
+} mm2_metal_ksw2_req_t;
+
+/* Submit a batch of exact ksw_extd2 alignments asynchronously to Metal GPU.
+ * Automatically selects 32KB threadgroup SRAM (tlen <= 2880) or device scratch (tlen > 2880). */
+int mm2_metal_ksw2_submit(
+	uint32_t n_tasks,
+	const mm2_metal_ksw2_task_t *tasks,
+	const uint8_t *q_all,
+	size_t q_total_bytes,
+	const uint8_t *t_all,
+	size_t t_total_bytes,
+	mm2_metal_ksw2_req_t *req_out);
+
+/* Wait for an in-flight Metal ksw_extd2 batch, unpack ez_out, and run CPU CIGAR backtrack. */
+int mm2_metal_ksw2_wait(
+	mm2_metal_ksw2_req_t *req,
+	int n_bt_threads,
+	ksw_extz_t *ez_out,
+	double *gpu_ms_out,
+	double *bt_ms_out);
+
 /*
- * Run a batch of exact ksw_extd2 alignments on Metal GPU.
+ * Run a batch of exact ksw_extd2 alignments on Metal GPU (synchronous wrapper).
  *
  * Inputs:
  *   n_tasks       number of alignment tasks

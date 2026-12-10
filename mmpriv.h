@@ -149,6 +149,67 @@ static inline float mg_log2(float x) // NB: this doesn't work when x<2
 	return log_2;
 }
 
+#ifdef MM2_METAL_GPU
+#include "ksw2.h"
+
+mm128_t *mg_lchain_dp_post_metal(void *km, int64_t n, mm128_t *a,
+                                 const int32_t *f32, const int32_t *p32, const int32_t *v32,
+                                 int bw, int min_cnt, int min_sc, int is_cdna,
+                                 int *n_u_, uint64_t **_u);
+
+typedef struct {
+	int32_t as1, cnt1;
+	int32_t n_gaps;
+	int32_t gap_off;
+} mm_metal_chain_pre_t;
+
+typedef struct {
+	int32_t n_regs;
+	int32_t n_a;
+	uint8_t *qseq0_buf;
+	mm_metal_chain_pre_t *chains;
+} mm_metal_read_pre_t;
+
+typedef struct {
+	int32_t  gap_i;
+	int32_t  ez_idx;
+	uint32_t q_off;
+	uint32_t t_off;
+	int32_t  qlen;
+	int32_t  tlen;
+	int32_t  w;
+	int32_t  zdrop;
+	int32_t  end_bonus;
+	int32_t  flag;
+} mm_metal_gap_task_t;
+
+typedef struct {
+	mm_metal_gap_task_t *tasks;
+	uint32_t n_tasks, cap_tasks;
+	uint8_t *q_buf;
+	size_t   q_len, q_cap;
+	uint8_t *t_buf;
+	size_t   t_len, t_cap;
+} mm_metal_gap_pool_t;
+
+void mm_metal_prescan_read(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi,
+                           int qlen, const char *qstr, int n_regs, mm_reg1_t *regs,
+                           mm128_t *a, mm_metal_read_pre_t *pre_out,
+                           mm_metal_gap_pool_t *pool);
+
+int mm_metal_run_ksw2_hetero(const mm_mapopt_t *opt, int n_threads,
+                             mm_metal_gap_pool_t *pool, ksw_extz_t **ez_out);
+
+mm_reg1_t *mm_align_skeleton_metal(void *km, const mm_mapopt_t *opt, const mm_idx_t *mi,
+                                   int qlen, const char *qstr, int *n_regs_, mm_reg1_t *regs,
+                                   mm128_t *a, const mm_metal_read_pre_t *pre,
+                                   const mm_metal_gap_task_t *gap_tasks,
+                                   const ksw_extz_t *ez_cache);
+
+void mm_metal_read_pre_free(mm_metal_read_pre_t *pre);
+void mm_metal_gap_pool_free(mm_metal_gap_pool_t *pool);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

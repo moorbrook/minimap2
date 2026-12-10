@@ -8,7 +8,11 @@
 #import <Metal/Metal.h>
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
 #include "lchain_metal.h"
+#ifdef MM2_METAL_EMBEDDED_LIB
+#include "lchain_metal_lib.h"
+#endif
 
 typedef struct {
 	id<MTLBuffer>        buf_tasks;
@@ -27,48 +31,79 @@ static id<MTLComputePipelineState> g_pipeline = nil;
 static char                        g_dev_name[128] = "uninitialized";
 static ring_slot_t                 g_ring[MM2_METAL_LCHAIN_RING_SLOTS];
 static uint32_t                    g_ring_cursor = 0;
+static pthread_mutex_t             g_init_mu = PTHREAD_MUTEX_INITIALIZER;
 
 int mm2_metal_lchain_init(const char *shader_path)
 {
+	pthread_mutex_lock(&g_init_mu);
+	if (g_pipeline != nil) {
+		pthread_mutex_unlock(&g_init_mu);
+		return 0;
+	}
 	@autoreleasepool {
-		if (g_pipeline != nil) return 0;
-
 		g_device = MTLCreateSystemDefaultDevice();
 		if (!g_device) {
 			fprintf(stderr, "[METAL] No Metal device available\n");
+			pthread_mutex_unlock(&g_init_mu);
 			return -1;
 		}
 		strncpy(g_dev_name, [[g_device name] UTF8String], sizeof(g_dev_name) - 1);
 		g_dev_name[sizeof(g_dev_name) - 1] = '\0';
 
 		NSError *err = nil;
-		NSString *path = [NSString stringWithUTF8String:shader_path];
-		NSString *src = [NSString stringWithContentsOfFile:path
-		                                          encoding:NSUTF8StringEncoding
-		                                             error:&err];
-		if (!src) {
-			fprintf(stderr, "[METAL] Failed to read shader %s: %s\n",
-			        shader_path, [[err localizedDescription] UTF8String]);
-			return -2;
-		}
+		id<MTLLibrary> lib = nil;
 
-		MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+#ifdef MM2_METAL_EMBEDDED_LIB
+		if (shader_path == NULL) {
+			dispatch_data_t data = dispatch_data_create(
+				lchain_metal_metallib, lchain_metal_metallib_len,
+				dispatch_get_global_queue(0, 0), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+			lib = [g_device newLibraryWithData:data error:&err];
+			if (!lib) {
+				fprintf(stderr, "[METAL] Embedded metallib load error: %s\n",
+				        [[err localizedDescription] UTF8String]);
+				pthread_mutex_unlock(&g_init_mu);
+				return -3;
+			}
+		}
+#endif
+		if (!lib) {
+			if (!shader_path) {
+				fprintf(stderr, "[METAL] shader_path is NULL and embedded lib not compiled\n");
+				pthread_mutex_unlock(&g_init_mu);
+				return -2;
+			}
+			NSString *path = [NSString stringWithUTF8String:shader_path];
+			NSString *src = [NSString stringWithContentsOfFile:path
+			                                          encoding:NSUTF8StringEncoding
+			                                             error:&err];
+			if (!src) {
+				fprintf(stderr, "[METAL] Failed to read shader %s: %s\n",
+				        shader_path, [[err localizedDescription] UTF8String]);
+				pthread_mutex_unlock(&g_init_mu);
+				return -2;
+			}
+
+			MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
 #if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
-		opts.mathMode = MTLMathModeSafe; /* Strict IEEE-754 parity with stock minimap2 */
+			opts.mathMode = MTLMathModeSafe; /* Strict IEEE-754 parity with stock minimap2 */
 #else
-		opts.fastMathEnabled = NO;
+			opts.fastMathEnabled = NO;
 #endif
 
-		id<MTLLibrary> lib = [g_device newLibraryWithSource:src options:opts error:&err];
-		if (!lib) {
-			fprintf(stderr, "[METAL] Shader compile error: %s\n",
-			        [[err localizedDescription] UTF8String]);
-			return -3;
+			lib = [g_device newLibraryWithSource:src options:opts error:&err];
+			if (!lib) {
+				fprintf(stderr, "[METAL] Shader compile error: %s\n",
+				        [[err localizedDescription] UTF8String]);
+				pthread_mutex_unlock(&g_init_mu);
+				return -3;
+			}
 		}
 
 		id<MTLFunction> fn = [lib newFunctionWithName:@"mg_lchain_dp_batched_metal"];
 		if (!fn) {
 			fprintf(stderr, "[METAL] Kernel mg_lchain_dp_batched_metal not found\n");
+			pthread_mutex_unlock(&g_init_mu);
 			return -4;
 		}
 
@@ -76,14 +111,17 @@ int mm2_metal_lchain_init(const char *shader_path)
 		if (!g_pipeline) {
 			fprintf(stderr, "[METAL] Pipeline error: %s\n",
 			        [[err localizedDescription] UTF8String]);
+			pthread_mutex_unlock(&g_init_mu);
 			return -5;
 		}
 
 		g_queue = [g_device newCommandQueue];
 		if (!g_queue) {
 			fprintf(stderr, "[METAL] CommandQueue creation failed\n");
+			pthread_mutex_unlock(&g_init_mu);
 			return -6;
 		}
+		pthread_mutex_unlock(&g_init_mu);
 		return 0;
 	}
 }

@@ -14,19 +14,26 @@
 #include <time.h>
 #include <pthread.h>
 #include "ksw2_metal.h"
+#ifdef MM2_METAL_EMBEDDED_LIB
+#include "ksw2_metal_lib.h"
+#endif
 
 static id<MTLDevice>               g_device         = nil;
 static id<MTLCommandQueue>         g_queue          = nil;
 static id<MTLComputePipelineState> g_pipe_sram_sc   = nil;
 static id<MTLComputePipelineState> g_pipe_sram_full = nil;
+static id<MTLComputePipelineState> g_pipe_dev_full  = nil;
+static id<MTLCommandBuffer>        g_inflight_cmd   = nil;
 static char                        g_dev_name[128]  = "uninitialized";
+static pthread_mutex_t             g_ksw_init_mu    = PTHREAD_MUTEX_INITIALIZER;
 
 /* Persistent lazily-grown shared buffers */
-static id<MTLBuffer> g_buf_tasks = nil; static size_t g_cap_tasks = 0;
-static id<MTLBuffer> g_buf_q     = nil; static size_t g_cap_q     = 0;
-static id<MTLBuffer> g_buf_t     = nil; static size_t g_cap_t     = 0;
-static id<MTLBuffer> g_buf_p     = nil; static size_t g_cap_p     = 0;
-static id<MTLBuffer> g_buf_res   = nil; static size_t g_cap_res   = 0;
+static id<MTLBuffer> g_buf_tasks   = nil; static size_t g_cap_tasks   = 0;
+static id<MTLBuffer> g_buf_q       = nil; static size_t g_cap_q       = 0;
+static id<MTLBuffer> g_buf_t       = nil; static size_t g_cap_t       = 0;
+static id<MTLBuffer> g_buf_p       = nil; static size_t g_cap_p       = 0;
+static id<MTLBuffer> g_buf_res     = nil; static size_t g_cap_res     = 0;
+static id<MTLBuffer> g_buf_scratch = nil; static size_t g_cap_scratch = 0;
 
 static double now_sec(void)
 {
@@ -48,46 +55,77 @@ static id<MTLBuffer> ensure_buf(id<MTLBuffer> __strong *buf, size_t *cap, size_t
 
 int mm2_metal_ksw2_init(const char *shader_path)
 {
+	pthread_mutex_lock(&g_ksw_init_mu);
+	if (g_pipe_sram_full != nil) {
+		pthread_mutex_unlock(&g_ksw_init_mu);
+		return 0;
+	}
 	@autoreleasepool {
-		if (g_pipe_sram_full != nil) return 0;
-
 		g_device = MTLCreateSystemDefaultDevice();
 		if (!g_device) {
 			fprintf(stderr, "[METAL KSW2] No Metal device available\n");
+			pthread_mutex_unlock(&g_ksw_init_mu);
 			return -1;
 		}
 		strncpy(g_dev_name, [[g_device name] UTF8String], sizeof(g_dev_name) - 1);
 		g_dev_name[sizeof(g_dev_name) - 1] = '\0';
 
 		NSError *err = nil;
-		NSString *path = [NSString stringWithUTF8String:shader_path];
-		NSString *src = [NSString stringWithContentsOfFile:path
-		                                          encoding:NSUTF8StringEncoding
-		                                             error:&err];
-		if (!src) {
-			fprintf(stderr, "[METAL KSW2] Failed to read shader %s: %s\n",
-			        shader_path, [[err localizedDescription] UTF8String]);
-			return -2;
-		}
+		id<MTLLibrary> lib = nil;
 
-		MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+#ifdef MM2_METAL_EMBEDDED_LIB
+		if (shader_path == NULL) {
+			dispatch_data_t data = dispatch_data_create(
+				ksw2_metal_metallib, ksw2_metal_metallib_len,
+				dispatch_get_global_queue(0, 0), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+			lib = [g_device newLibraryWithData:data error:&err];
+			if (!lib) {
+				fprintf(stderr, "[METAL KSW2] Embedded metallib load error: %s\n",
+				        [[err localizedDescription] UTF8String]);
+				pthread_mutex_unlock(&g_ksw_init_mu);
+				return -3;
+			}
+		}
+#endif
+		if (!lib) {
+			if (!shader_path) {
+				fprintf(stderr, "[METAL KSW2] shader_path is NULL and embedded lib not compiled\n");
+				pthread_mutex_unlock(&g_ksw_init_mu);
+				return -2;
+			}
+			NSString *path = [NSString stringWithUTF8String:shader_path];
+			NSString *src = [NSString stringWithContentsOfFile:path
+			                                          encoding:NSUTF8StringEncoding
+			                                             error:&err];
+			if (!src) {
+				fprintf(stderr, "[METAL KSW2] Failed to read shader %s: %s\n",
+				        shader_path, [[err localizedDescription] UTF8String]);
+				pthread_mutex_unlock(&g_ksw_init_mu);
+				return -2;
+			}
+
+			MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
 #if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
-		opts.mathMode = MTLMathModeSafe;
+			opts.mathMode = MTLMathModeSafe;
 #else
-		opts.fastMathEnabled = NO;
+			opts.fastMathEnabled = NO;
 #endif
 
-		id<MTLLibrary> lib = [g_device newLibraryWithSource:src options:opts error:&err];
-		if (!lib) {
-			fprintf(stderr, "[METAL KSW2] Shader compile error: %s\n",
-			        [[err localizedDescription] UTF8String]);
-			return -3;
+			lib = [g_device newLibraryWithSource:src options:opts error:&err];
+			if (!lib) {
+				fprintf(stderr, "[METAL KSW2] Shader compile error: %s\n",
+				        [[err localizedDescription] UTF8String]);
+				pthread_mutex_unlock(&g_ksw_init_mu);
+				return -3;
+			}
 		}
 
-		id<MTLFunction> fn_sc = [lib newFunctionWithName:@"ksw_extd2_sram_score_metal"];
-		id<MTLFunction> fn_fl = [lib newFunctionWithName:@"ksw_extd2_sram_full_metal"];
-		if (!fn_sc || !fn_fl) {
+		id<MTLFunction> fn_sc  = [lib newFunctionWithName:@"ksw_extd2_sram_score_metal"];
+		id<MTLFunction> fn_fl  = [lib newFunctionWithName:@"ksw_extd2_sram_full_metal"];
+		id<MTLFunction> fn_dev = [lib newFunctionWithName:@"ksw_extd2_dev_full_metal"];
+		if (!fn_sc || !fn_fl || !fn_dev) {
 			fprintf(stderr, "[METAL KSW2] Kernel functions not found\n");
+			pthread_mutex_unlock(&g_ksw_init_mu);
 			return -4;
 		}
 
@@ -95,20 +133,31 @@ int mm2_metal_ksw2_init(const char *shader_path)
 		if (!g_pipe_sram_sc) {
 			fprintf(stderr, "[METAL KSW2] Pipeline error (score): %s\n",
 			        [[err localizedDescription] UTF8String]);
+			pthread_mutex_unlock(&g_ksw_init_mu);
 			return -5;
 		}
 		g_pipe_sram_full = [g_device newComputePipelineStateWithFunction:fn_fl error:&err];
 		if (!g_pipe_sram_full) {
 			fprintf(stderr, "[METAL KSW2] Pipeline error (full): %s\n",
 			        [[err localizedDescription] UTF8String]);
+			pthread_mutex_unlock(&g_ksw_init_mu);
+			return -5;
+		}
+		g_pipe_dev_full = [g_device newComputePipelineStateWithFunction:fn_dev error:&err];
+		if (!g_pipe_dev_full) {
+			fprintf(stderr, "[METAL KSW2] Pipeline error (dev): %s\n",
+			        [[err localizedDescription] UTF8String]);
+			pthread_mutex_unlock(&g_ksw_init_mu);
 			return -5;
 		}
 
 		g_queue = [g_device newCommandQueue];
 		if (!g_queue) {
 			fprintf(stderr, "[METAL KSW2] CommandQueue creation failed\n");
+			pthread_mutex_unlock(&g_ksw_init_mu);
 			return -6;
 		}
+		pthread_mutex_unlock(&g_ksw_init_mu);
 		return 0;
 	}
 }
@@ -179,24 +228,28 @@ static void *bt_worker_fn(void *arg)
 	return NULL;
 }
 
-int mm2_metal_ksw2_extd2_batch(
+int mm2_metal_ksw2_submit(
 	uint32_t n_tasks,
 	const mm2_metal_ksw2_task_t *tasks,
 	const uint8_t *q_all,
 	size_t q_total_bytes,
 	const uint8_t *t_all,
 	size_t t_total_bytes,
-	int n_bt_threads,
-	ksw_extz_t *ez_out,
-	double *gpu_ms_out,
-	double *bt_ms_out)
+	mm2_metal_ksw2_req_t *req_out)
 {
-	if (gpu_ms_out) *gpu_ms_out = 0.0;
-	if (bt_ms_out)  *bt_ms_out  = 0.0;
+	if (!req_out) return -1;
+	req_out->n_tasks = n_tasks;
+	req_out->any_cigar = 0;
+	req_out->active = 0;
 	if (n_tasks == 0) return 0;
-	if (!g_pipe_sram_full) return -1;
+	if (!g_pipe_sram_full || !g_pipe_dev_full) return -1;
 
 	@autoreleasepool {
+		if (g_inflight_cmd != nil) {
+			[g_inflight_cmd waitUntilCompleted];
+			g_inflight_cmd = nil;
+		}
+
 		ensure_buf(&g_buf_tasks, &g_cap_tasks, (size_t)n_tasks * sizeof(mm2_metal_ksw2_task_t));
 		ensure_buf(&g_buf_q,     &g_cap_q,     q_total_bytes > 0 ? q_total_bytes : 64);
 		ensure_buf(&g_buf_t,     &g_cap_t,     t_total_bytes > 0 ? t_total_bytes : 64);
@@ -214,10 +267,6 @@ int mm2_metal_ksw2_extd2_batch(
 
 		for (uint32_t i = 0; i < n_tasks; ++i) {
 			mm2_metal_ksw2_task_t *tk = &dev_tasks[i];
-			if (tk->tlen > 2880) {
-				fprintf(stderr, "[METAL KSW2] Task %u tlen=%d exceeds 32KB SRAM limit 2880\n", i, tk->tlen);
-				return -2;
-			}
 			if (tk->tlen > 0) {
 				uint32_t t16 = (uint32_t)(((tk->tlen + 15) / 16) * 16);
 				if (t16 > max_t16) max_t16 = t16;
@@ -256,11 +305,23 @@ int mm2_metal_ksw2_extd2_batch(
 		}
 
 		const uint32_t stride_t = max_t16;
-		const NSUInteger tg_mem_bytes = ((NSUInteger)stride_t * 11u + 15u) & ~(NSUInteger)15u;
+		const int use_dev = (stride_t > 2880u);
+
+		if (use_dev) {
+			size_t scratch_bytes = (size_t)n_tasks * (size_t)stride_t * 11u;
+			if (!ensure_buf(&g_buf_scratch, &g_cap_scratch, scratch_bytes)) {
+				fprintf(stderr, "[METAL KSW2] Scratch allocation failed (%zu)\n", scratch_bytes);
+				return -2;
+			}
+		}
 
 		id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
 		id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-		[enc setComputePipelineState:(all_fast_score_only ? g_pipe_sram_sc : g_pipe_sram_full)];
+		if (use_dev) {
+			[enc setComputePipelineState:g_pipe_dev_full];
+		} else {
+			[enc setComputePipelineState:(all_fast_score_only ? g_pipe_sram_sc : g_pipe_sram_full)];
+		}
 		[enc setBuffer:g_buf_tasks offset:0 atIndex:0];
 		[enc setBuffer:g_buf_q     offset:0 atIndex:1];
 		[enc setBuffer:g_buf_t     offset:0 atIndex:2];
@@ -268,27 +329,58 @@ int mm2_metal_ksw2_extd2_batch(
 		[enc setBuffer:g_buf_res   offset:0 atIndex:4];
 		[enc setBytes:&n_tasks  length:sizeof(uint32_t) atIndex:5];
 		[enc setBytes:&stride_t length:sizeof(uint32_t) atIndex:6];
-		[enc setThreadgroupMemoryLength:tg_mem_bytes atIndex:0];
+		if (use_dev) {
+			[enc setBuffer:g_buf_scratch offset:0 atIndex:7];
+		} else {
+			const NSUInteger tg_mem_bytes = ((NSUInteger)stride_t * 11u + 15u) & ~(NSUInteger)15u;
+			[enc setThreadgroupMemoryLength:tg_mem_bytes atIndex:0];
+		}
 
-		/* 1 SIMD-group (32 threads) per threadgroup -> maximum SRAM occupancy */
+		/* 1 SIMD-group (32 threads) per threadgroup */
 		[enc dispatchThreadgroups:MTLSizeMake(n_tasks, 1, 1)
 		    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 		[enc endEncoding];
 
 		[cmd commit];
-		[cmd waitUntilCompleted];
+		g_inflight_cmd = cmd;
+		req_out->any_cigar = any_cigar;
+		req_out->active = 1;
+		return 0;
+	}
+}
 
-		if ([cmd status] != MTLCommandBufferStatusCompleted) {
-			fprintf(stderr, "[METAL KSW2] Command buffer failed: %s\n",
-			        [[[cmd error] localizedDescription] UTF8String]);
-			return -3;
+int mm2_metal_ksw2_wait(
+	mm2_metal_ksw2_req_t *req,
+	int n_bt_threads,
+	ksw_extz_t *ez_out,
+	double *gpu_ms_out,
+	double *bt_ms_out)
+{
+	if (gpu_ms_out) *gpu_ms_out = 0.0;
+	if (bt_ms_out)  *bt_ms_out  = 0.0;
+	if (!req || !req->active || req->n_tasks == 0) return 0;
+
+	@autoreleasepool {
+		id<MTLCommandBuffer> cmd = g_inflight_cmd;
+		g_inflight_cmd = nil;
+		req->active = 0;
+
+		if (cmd != nil) {
+			[cmd waitUntilCompleted];
+			if ([cmd status] != MTLCommandBufferStatusCompleted) {
+				fprintf(stderr, "[METAL KSW2] Command buffer failed: %s\n",
+				        [[[cmd error] localizedDescription] UTF8String]);
+				return -3;
+			}
+			if (gpu_ms_out) {
+				*gpu_ms_out = ([cmd GPUEndTime] - [cmd GPUStartTime]) * 1000.0;
+			}
 		}
 
-		if (gpu_ms_out) {
-			*gpu_ms_out = ([cmd GPUEndTime] - [cmd GPUStartTime]) * 1000.0;
-		}
+		uint32_t n_tasks = req->n_tasks;
+		const mm2_metal_ksw2_task_t *dev_tasks = (const mm2_metal_ksw2_task_t *)[g_buf_tasks contents];
+		const mm2_metal_ksw2_res_t  *dev_res   = (const mm2_metal_ksw2_res_t *)[g_buf_res contents];
 
-		const mm2_metal_ksw2_res_t *dev_res = (const mm2_metal_ksw2_res_t *)[g_buf_res contents];
 		for (uint32_t i = 0; i < n_tasks; ++i) {
 			ksw_reset_extz(&ez_out[i]);
 			ez_out[i].max       = dev_res[i].max_score;
@@ -303,7 +395,7 @@ int mm2_metal_ksw2_extd2_batch(
 			ez_out[i].reach_end = dev_res[i].reach_end;
 		}
 
-		if (any_cigar) {
+		if (req->any_cigar) {
 			double tb0 = now_sec();
 			const uint8_t *p_ptr = (const uint8_t *)[g_buf_p contents];
 			if (n_bt_threads < 1) n_bt_threads = 1;
@@ -326,4 +418,22 @@ int mm2_metal_ksw2_extd2_batch(
 
 		return 0;
 	}
+}
+
+int mm2_metal_ksw2_extd2_batch(
+	uint32_t n_tasks,
+	const mm2_metal_ksw2_task_t *tasks,
+	const uint8_t *q_all,
+	size_t q_total_bytes,
+	const uint8_t *t_all,
+	size_t t_total_bytes,
+	int n_bt_threads,
+	ksw_extz_t *ez_out,
+	double *gpu_ms_out,
+	double *bt_ms_out)
+{
+	mm2_metal_ksw2_req_t req;
+	int rc = mm2_metal_ksw2_submit(n_tasks, tasks, q_all, q_total_bytes, t_all, t_total_bytes, &req);
+	if (rc != 0) return rc;
+	return mm2_metal_ksw2_wait(&req, n_bt_threads, ez_out, gpu_ms_out, bt_ms_out);
 }

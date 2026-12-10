@@ -9,6 +9,11 @@
 #include "mmpriv.h"
 #include "bseq.h"
 #include "khash.h"
+#ifdef MM2_METAL_GPU
+#include <stdio.h>
+#include <time.h>
+#include "verified_fast/metal/lchain_metal.h"
+#endif
 
 mm_tbuf_t *mm_tbuf_init(void)
 {
@@ -596,6 +601,369 @@ static void merge_hits(step_t *s)
 	km_destroy(km);
 }
 
+#ifdef MM2_METAL_GPU
+typedef struct {
+	int32_t  qlen, rep_len, n_mini_pos, n_regs0;
+	int32_t  max_chain_gap_ref, max_chain_gap_qry;
+	uint32_t hash;
+	int64_t  n_a;
+	mm128_v  mv;
+	mm128_t *a;
+	uint64_t *u, *mini_pos;
+	mm_reg1_t *regs0;
+	mm_metal_read_pre_t pre;
+	uint32_t gpu_a_off;
+	int      gpu_chained;
+	int      skip_read;
+} metal_rstate_t;
+
+typedef struct {
+	step_t *s;
+	metal_rstate_t *rs;
+	mm2_metal_lchain_slot_t *lchain_slot;
+	int use_gpu_chain;
+	int do_prescan;
+	mm_metal_gap_pool_t *tpools;
+	int *read_tid;
+	const mm_metal_gap_pool_t *pool;
+	const ksw_extz_t *ez_cache;
+} metal_batch_ctx_t;
+
+static double map_metal_now_sec(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void metal_seed_one(const mm_idx_t *mi, const mm_mapopt_t *opt, const mm_bseq1_t *seq, metal_rstate_t *r)
+{
+	const char *qseq = seq->seq;
+	int qlen = seq->l_seq;
+	memset(r, 0, sizeof(*r));
+	r->qlen = qlen;
+	if (qlen == 0 || (opt->max_qlen > 0 && qlen > opt->max_qlen)) {
+		r->skip_read = 1;
+		return;
+	}
+	r->hash  = seq->name && !(opt->flag & MM_F_NO_HASH_NAME)? __ac_X31_hash_string(seq->name) : 0;
+	r->hash ^= __ac_Wang_hash(qlen) + __ac_Wang_hash(opt->seed);
+	r->hash  = __ac_Wang_hash(r->hash);
+
+	collect_minimizers(0, opt, mi, 1, &qlen, &qseq, &r->mv);
+	if (opt->q_occ_frac > 0.0f) mm_seed_mz_flt(0, &r->mv, opt->mid_occ, opt->q_occ_frac);
+	if (opt->flag & MM_F_HEAP_SORT)
+		r->a = collect_seed_hits_heap(0, opt, opt->mid_occ, mi, seq->name, &r->mv, qlen, &r->n_a, &r->rep_len, &r->n_mini_pos, &r->mini_pos);
+	else
+		r->a = collect_seed_hits(0, opt, opt->mid_occ, mi, seq->name, &r->mv, qlen, &r->n_a, &r->rep_len, &r->n_mini_pos, &r->mini_pos);
+
+	r->max_chain_gap_qry = opt->max_gap;
+	if (opt->max_gap_ref > 0) {
+		r->max_chain_gap_ref = opt->max_gap_ref;
+	} else if (opt->max_frag_len > 0) {
+		r->max_chain_gap_ref = opt->max_frag_len - qlen;
+		if (r->max_chain_gap_ref < opt->max_gap) r->max_chain_gap_ref = opt->max_gap;
+	} else r->max_chain_gap_ref = opt->max_gap;
+}
+
+static void metal_postchain_one(const mm_idx_t *mi, const mm_mapopt_t *opt, const mm_bseq1_t *seq,
+                                metal_rstate_t *r, const mm2_metal_lchain_slot_t *slot)
+{
+	if (r->skip_read) return;
+	float chn_pen_gap  = opt->chain_gap_scale * 0.01f * mi->k;
+	float chn_pen_skip = opt->chain_skip_scale * 0.01f * mi->k;
+
+	if (r->gpu_chained && slot) {
+		r->a = mg_lchain_dp_post_metal(0, r->n_a, r->a,
+		                               slot->f + r->gpu_a_off,
+		                               slot->p + r->gpu_a_off,
+		                               slot->v + r->gpu_a_off,
+		                               opt->bw, opt->min_cnt, opt->min_chain_score, 0,
+		                               &r->n_regs0, &r->u);
+	} else if (opt->flag & MM_F_RMQ) {
+		r->a = mg_lchain_rmq(opt->max_gap, opt->rmq_inner_dist, opt->bw, opt->max_chain_skip, opt->rmq_size_cap,
+		                     opt->min_cnt, opt->min_chain_score, chn_pen_gap, chn_pen_skip,
+		                     r->n_a, r->a, &r->n_regs0, &r->u, 0);
+	} else {
+		r->a = mg_lchain_dp(r->max_chain_gap_ref, r->max_chain_gap_qry, opt->bw, opt->max_chain_skip, opt->max_chain_iter,
+		                    opt->min_cnt, opt->min_chain_score, chn_pen_gap, chn_pen_skip,
+		                    0, 1, r->n_a, r->a, &r->n_regs0, &r->u, 0);
+	}
+
+	if (opt->bw_long > opt->bw && (opt->flag & MM_F_NO_LJOIN) == 0 && r->n_regs0 > 1) {
+		int32_t st = (int32_t)r->a[0].y, en = (int32_t)r->a[(int32_t)r->u[0] - 1].y;
+		if (r->qlen - (en - st) > opt->rmq_rescue_size || en - st > r->qlen * opt->rmq_rescue_ratio) {
+			int32_t k;
+			for (k = 0, r->n_a = 0; k < r->n_regs0; ++k) r->n_a += (int32_t)r->u[k];
+			free(r->u);
+			radix_sort_128x(r->a, r->a + r->n_a);
+			r->a = mg_lchain_rmq(opt->max_gap, opt->rmq_inner_dist, opt->bw_long, opt->max_chain_skip, opt->rmq_size_cap,
+			                     opt->min_cnt, opt->min_chain_score, chn_pen_gap, chn_pen_skip,
+			                     r->n_a, r->a, &r->n_regs0, &r->u, 0);
+		}
+	} else if (opt->max_occ > opt->mid_occ && r->rep_len > 0 && !(opt->flag & MM_F_RMQ)) {
+		if (r->n_regs0 == 0) {
+			free(r->a); free(r->u); free(r->mini_pos);
+			if (opt->flag & MM_F_HEAP_SORT)
+				r->a = collect_seed_hits_heap(0, opt, opt->max_occ, mi, seq->name, &r->mv, r->qlen, &r->n_a, &r->rep_len, &r->n_mini_pos, &r->mini_pos);
+			else
+				r->a = collect_seed_hits(0, opt, opt->max_occ, mi, seq->name, &r->mv, r->qlen, &r->n_a, &r->rep_len, &r->n_mini_pos, &r->mini_pos);
+			r->a = mg_lchain_dp(r->max_chain_gap_ref, r->max_chain_gap_qry, opt->bw, opt->max_chain_skip, opt->max_chain_iter,
+			                    opt->min_cnt, opt->min_chain_score, chn_pen_gap, chn_pen_skip,
+			                    0, 1, r->n_a, r->a, &r->n_regs0, &r->u, 0);
+		}
+	}
+
+	r->regs0 = mm_gen_regs(0, r->hash, r->qlen, r->n_regs0, r->u, r->a, !!(opt->flag & MM_F_QSTRAND));
+	if (mi->n_alt) {
+		mm_mark_alt(mi, r->n_regs0, r->regs0);
+		mm_hit_sort(0, &r->n_regs0, r->regs0, opt->alt_drop);
+	}
+	chain_post(opt, r->max_chain_gap_ref, mi, 0, r->qlen, 1, &r->qlen, &r->n_regs0, r->regs0, r->a);
+	if (!(opt->flag & MM_F_QSTRAND)) {
+		mm_est_err(mi, r->qlen, r->n_regs0, r->regs0, r->a, r->n_mini_pos, r->mini_pos);
+		r->n_regs0 = mm_filter_strand_retained(r->n_regs0, r->regs0);
+	}
+}
+
+static void metal_seed_worker(void *_data, long i, int tid)
+{
+	metal_batch_ctx_t *ctx = (metal_batch_ctx_t*)_data;
+	int off = ctx->s->seg_off[i];
+	(void)tid;
+	metal_seed_one(ctx->s->p->mi, ctx->s->p->opt, &ctx->s->seq[off], &ctx->rs[i]);
+	if (!ctx->use_gpu_chain)
+		metal_postchain_one(ctx->s->p->mi, ctx->s->p->opt, &ctx->s->seq[off], &ctx->rs[i], 0);
+}
+
+static void metal_postchain_worker(void *_data, long i, int tid)
+{
+	metal_batch_ctx_t *ctx = (metal_batch_ctx_t*)_data;
+	int off = ctx->s->seg_off[i];
+	(void)tid;
+	metal_postchain_one(ctx->s->p->mi, ctx->s->p->opt, &ctx->s->seq[off], &ctx->rs[i], ctx->lchain_slot);
+}
+
+static void metal_prescan_worker(void *_data, long i, int tid)
+{
+	metal_batch_ctx_t *ctx = (metal_batch_ctx_t*)_data;
+	metal_rstate_t *r = &ctx->rs[i];
+	if (r->skip_read) return;
+	int off = ctx->s->seg_off[i];
+	ctx->read_tid[i] = tid;
+	mm_metal_prescan_read(0, ctx->s->p->opt, ctx->s->p->mi, r->qlen, ctx->s->seq[off].seq,
+	                      r->n_regs0, r->regs0, r->a, &r->pre, &ctx->tpools[tid]);
+}
+
+static void metal_align_worker(void *_data, long i, int tid)
+{
+	metal_batch_ctx_t *ctx = (metal_batch_ctx_t*)_data;
+	step_t *s = ctx->s;
+	const mm_mapopt_t *opt = s->p->opt;
+	const mm_idx_t *mi = s->p->mi;
+	int off = s->seg_off[i];
+	mm_tbuf_t *b = s->buf[tid];
+	metal_rstate_t *r = &ctx->rs[i];
+
+	if (r->skip_read) {
+		s->n_reg[off] = 0;
+		s->reg[off] = 0;
+		return;
+	}
+
+	if (opt->flag & MM_F_CIGAR) {
+		if (ctx->do_prescan) {
+			r->regs0 = mm_align_skeleton_metal(b->km, opt, mi, r->qlen, s->seq[off].seq,
+			                                   &r->n_regs0, r->regs0, r->a, &r->pre,
+			                                   ctx->pool ? ctx->pool->tasks : 0, ctx->ez_cache);
+		} else {
+			r->regs0 = mm_align_skeleton(b->km, opt, mi, r->qlen, s->seq[off].seq,
+			                             &r->n_regs0, r->regs0, r->a);
+		}
+		if (!(opt->flag & MM_F_ALL_CHAINS)) {
+			mm_set_parent(b->km, opt->mask_level, opt->mask_len, r->n_regs0, r->regs0, opt->a * 2 + opt->b, opt->flag & MM_F_HARD_MLEVEL, opt->alt_drop);
+			mm_select_sub(b->km, opt->pri_ratio, mi->k * 2, opt->best_n, 0, opt->max_gap * 0.8, &r->n_regs0, r->regs0);
+			mm_set_sam_pri(r->n_regs0, r->regs0);
+		}
+	}
+	r->regs0 = (mm_reg1_t*)realloc(r->regs0, sizeof(*r->regs0) * r->n_regs0);
+	mm_set_mapq2(b->km, r->n_regs0, r->regs0, opt->min_chain_score, opt->a, r->rep_len, 0, 0);
+
+	s->n_reg[off]    = r->n_regs0;
+	s->reg[off]      = r->regs0;
+	s->rep_len[off]  = r->rep_len;
+	s->frag_gap[off] = r->max_chain_gap_ref;
+
+	free(r->mv.a);
+	free(r->a);
+	free(r->u);
+	free(r->mini_pos);
+	mm_metal_read_pre_free(&r->pre);
+}
+
+static int metal_batch_eligible(const step_t *s)
+{
+	const mm_mapopt_t *opt = s->p->opt;
+	if (s->n_frag < 16) return 0;
+	if (opt->flag & (MM_F_SR | MM_F_SPLICE | MM_F_WEAK_PAIRING | MM_F_INDEPEND_SEG | MM_F_ADAPTIVE)) return 0;
+	if (mm_dbg_flag & (MM_DBG_PRINT_QNAME | MM_DBG_PRINT_SEED | MM_DBG_PRINT_CHAIN)) return 0;
+	int use_gpu_chain = !(opt->flag & MM_F_RMQ) && opt->max_chain_skip >= opt->max_chain_iter;
+	int use_gpu_ksw2  = !!(opt->flag & MM_F_CIGAR) && !(opt->q == opt->q2 && opt->e == opt->e2);
+	if (!use_gpu_chain && (!use_gpu_ksw2 || s->n_frag < 256)) return 0;
+	for (int i = 0; i < s->n_frag; ++i)
+		if (s->n_seg[i] != 1) return 0;
+	return 1;
+}
+
+static void worker_metal_batch(step_t *s)
+{
+	const mm_mapopt_t *opt = s->p->opt;
+	const mm_idx_t *mi = s->p->mi;
+	int n_threads = s->p->n_threads;
+	int n_frag = s->n_frag;
+
+	int use_gpu_chain = !(opt->flag & MM_F_RMQ) && opt->max_chain_skip >= opt->max_chain_iter;
+	int use_gpu_ksw2  = !!(opt->flag & MM_F_CIGAR) && !(opt->q == opt->q2 && opt->e == opt->e2);
+
+	metal_rstate_t *rs = (metal_rstate_t*)calloc((size_t)n_frag, sizeof(metal_rstate_t));
+	metal_batch_ctx_t ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.s = s;
+	ctx.rs = rs;
+	ctx.use_gpu_chain = use_gpu_chain;
+
+	/* Phase 1: Seeding (+ CPU chaining if not GPU chaining) */
+	kt_for(n_threads, metal_seed_worker, &ctx, n_frag);
+
+	if (use_gpu_chain) {
+		uint32_t n_gpu = 0, total_n = 0;
+		for (int i = 0; i < n_frag; ++i) {
+			if (!rs[i].skip_read && rs[i].n_a >= 128 && rs[i].n_a <= INT32_MAX) {
+				n_gpu++;
+				total_n += (uint32_t)rs[i].n_a;
+			}
+		}
+		mm2_metal_lchain_slot_t slot;
+		int gpu_ok = 0;
+		if (n_gpu >= 8 && total_n > 0 && mm2_metal_lchain_init(NULL) == 0) {
+			double t_lc0 = map_metal_now_sec();
+			if (mm2_metal_lchain_ring_acquire(n_gpu, total_n, &slot) == 0) {
+				float chn_pen_gap  = opt->chain_gap_scale * 0.01f * mi->k;
+				float chn_pen_skip = opt->chain_skip_scale * 0.01f * mi->k;
+				uint32_t k = 0, off = 0;
+				for (int i = 0; i < n_frag; ++i) {
+					if (!rs[i].skip_read && rs[i].n_a >= 128 && rs[i].n_a <= INT32_MAX) {
+						uint32_t n = (uint32_t)rs[i].n_a;
+						rs[i].gpu_chained = 1;
+						rs[i].gpu_a_off   = off;
+						slot.tasks[k].offset       = off;
+						slot.tasks[k].n            = n;
+						slot.tasks[k].max_dist_x   = rs[i].max_chain_gap_ref;
+						slot.tasks[k].max_dist_y   = rs[i].max_chain_gap_qry;
+						slot.tasks[k].bw           = opt->bw;
+						slot.tasks[k].max_iter     = opt->max_chain_iter;
+						slot.tasks[k].chn_pen_gap  = chn_pen_gap;
+						slot.tasks[k].chn_pen_skip = chn_pen_skip;
+						slot.tasks[k].is_cdna      = 0;
+						slot.tasks[k].n_seg        = 1;
+						memcpy(slot.a + off, rs[i].a, (size_t)n * sizeof(mm128_t));
+						off += n;
+						k++;
+					}
+				}
+				double gms = 0.0;
+				if (mm2_metal_lchain_ring_submit(&slot) == 0 &&
+				    mm2_metal_lchain_ring_wait(&slot, &gms) == 0) {
+					gpu_ok = 1;
+					ctx.lchain_slot = &slot;
+					if (getenv("MM2_METAL_STATS")) {
+						fprintf(stderr, "[METAL LCHAIN] reads=%u/%d anchors=%u wall=%.2fms gpu=%.2fms\n",
+						        n_gpu, n_frag, total_n, (map_metal_now_sec() - t_lc0) * 1000.0, gms);
+					}
+				} else {
+					for (int i = 0; i < n_frag; ++i) rs[i].gpu_chained = 0;
+				}
+			}
+		}
+		if (!gpu_ok) ctx.lchain_slot = 0;
+		kt_for(n_threads, metal_postchain_worker, &ctx, n_frag);
+	}
+
+	/* Phase 2: Parallel Prescan + Heterogeneous CPU + Metal GPU ksw_extd2 */
+	mm_metal_gap_pool_t pool;
+	memset(&pool, 0, sizeof(pool));
+	ksw_extz_t *ez_cache = 0;
+	if (use_gpu_ksw2 && n_frag >= 256) {
+		mm_metal_gap_pool_t *tpools = (mm_metal_gap_pool_t*)calloc((size_t)n_threads, sizeof(mm_metal_gap_pool_t));
+		int *read_tid = (int*)calloc((size_t)n_frag, sizeof(int));
+		ctx.tpools = tpools;
+		ctx.read_tid = read_tid;
+		kt_for(n_threads, metal_prescan_worker, &ctx, n_frag);
+
+		/* Merge thread-local gap pools into one contiguous batch pool */
+		uint32_t *t_task_off = (uint32_t*)calloc((size_t)n_threads, sizeof(uint32_t));
+		size_t total_q = 0, total_t = 0;
+		uint32_t total_tasks = 0;
+		for (int t = 0; t < n_threads; ++t) {
+			t_task_off[t] = total_tasks;
+			total_tasks += tpools[t].n_tasks;
+			total_q += tpools[t].q_len;
+			total_t += tpools[t].t_len;
+		}
+		if (total_tasks > 0) {
+			pool.tasks = (mm_metal_gap_task_t*)malloc((size_t)total_tasks * sizeof(mm_metal_gap_task_t));
+			pool.q_buf = (uint8_t*)malloc(total_q > 0 ? total_q : 1);
+			pool.t_buf = (uint8_t*)malloc(total_t > 0 ? total_t : 1);
+			pool.n_tasks = pool.cap_tasks = total_tasks;
+			pool.q_len = pool.q_cap = total_q;
+			pool.t_len = pool.t_cap = total_t;
+			size_t q_cur = 0, t_cur = 0;
+			for (int t = 0; t < n_threads; ++t) {
+				uint32_t nt = tpools[t].n_tasks, base = t_task_off[t];
+				if (nt > 0) {
+					memcpy(pool.tasks + base, tpools[t].tasks, (size_t)nt * sizeof(mm_metal_gap_task_t));
+					for (uint32_t k = 0; k < nt; ++k) {
+						pool.tasks[base + k].ez_idx = (int32_t)(base + k);
+						pool.tasks[base + k].q_off += (uint32_t)q_cur;
+						pool.tasks[base + k].t_off += (uint32_t)t_cur;
+					}
+					if (tpools[t].q_len > 0) memcpy(pool.q_buf + q_cur, tpools[t].q_buf, tpools[t].q_len);
+					if (tpools[t].t_len > 0) memcpy(pool.t_buf + t_cur, tpools[t].t_buf, tpools[t].t_len);
+					q_cur += tpools[t].q_len;
+					t_cur += tpools[t].t_len;
+				}
+			}
+			for (int i = 0; i < n_frag; ++i) {
+				if (rs[i].skip_read || !rs[i].pre.chains) continue;
+				uint32_t base = t_task_off[read_tid[i]];
+				for (int32_t c = 0; c < rs[i].pre.n_regs; ++c)
+					rs[i].pre.chains[c].gap_off += (int32_t)base;
+			}
+		}
+		for (int t = 0; t < n_threads; ++t) mm_metal_gap_pool_free(&tpools[t]);
+		free(tpools);
+		free(read_tid);
+		free(t_task_off);
+
+		ctx.do_prescan = 1;
+		if (mm_metal_run_ksw2_hetero(opt, n_threads, &pool, &ez_cache)) {
+			ctx.pool = &pool;
+			ctx.ez_cache = ez_cache;
+		}
+	}
+
+	/* Phase 3: Finalize alignment & MAPQ across CPU threads */
+	kt_for(n_threads, metal_align_worker, &ctx, n_frag);
+
+	if (ez_cache) {
+		for (uint32_t k = 0; k < pool.n_tasks; ++k) free(ez_cache[k].cigar);
+		free(ez_cache);
+	}
+	mm_metal_gap_pool_free(&pool);
+	free(rs);
+}
+#endif
+
 static void *worker_pipeline(void *shared, int step, void *in)
 {
 	int i, j, k;
@@ -631,6 +999,9 @@ static void *worker_pipeline(void *shared, int step, void *in)
 		} else free(s);
     } else if (step == 1) { // step 1: map
 		if (p->n_parts > 0) merge_hits((step_t*)in);
+#ifdef MM2_METAL_GPU
+		else if (metal_batch_eligible((step_t*)in)) worker_metal_batch((step_t*)in);
+#endif
 		else kt_for(p->n_threads, worker_for, in, ((step_t*)in)->n_frag);
 		return in;
     } else if (step == 2) { // step 2: output

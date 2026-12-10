@@ -16,7 +16,8 @@ LEAN_PROOFS := \
 	lean/ChainingSpec.lean \
 	lean/IsaMachineCodeEquiv.lean \
 	lean/WarpArgmaxEquiv.lean \
-	lean/NeonExtEquiv.lean
+	lean/NeonExtEquiv.lean \
+	adaptive_band/BandCert.lean
 
 .PHONY: verify proof-check abi-check diff-test metal-test ksw2-metal-test clean
 

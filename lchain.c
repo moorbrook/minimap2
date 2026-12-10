@@ -227,6 +227,38 @@ mm128_t *mg_lchain_dp(int max_dist_x, int max_dist_y, int bw, int max_skip, int 
 	return compact_a(km, n_u, u, n_v, v, a);
 }
 
+#ifdef MM2_METAL_GPU
+mm128_t *mg_lchain_dp_post_metal(void *km, int64_t n, mm128_t *a,
+                                 const int32_t *f32, const int32_t *p32, const int32_t *v32,
+                                 int bw, int min_cnt, int min_sc, int is_cdna,
+                                 int *n_u_, uint64_t **_u)
+{
+	int32_t *v, *t, n_u, n_v, max_drop = is_cdna ? INT32_MAX : bw;
+	int64_t *p, i;
+	uint64_t *u;
+
+	if (_u) *_u = 0, *n_u_ = 0;
+	if (n == 0 || a == 0) {
+		kfree(km, a);
+		return 0;
+	}
+	p = Kmalloc(km, int64_t, n);
+	v = Kmalloc(km, int32_t, n);
+	t = Kcalloc(km, int32_t, n);
+	for (i = 0; i < n; ++i) p[i] = (int64_t)p32[i];
+	memcpy(v, v32, (size_t)n * sizeof(int32_t));
+
+	u = mg_chain_backtrack(km, n, f32, p, v, t, min_cnt, min_sc, max_drop, &n_u, &n_v);
+	*n_u_ = n_u, *_u = u;
+	kfree(km, p); kfree(km, t);
+	if (n_u == 0) {
+		kfree(km, a); kfree(km, v);
+		return 0;
+	}
+	return compact_a(km, n_u, u, n_v, v, a);
+}
+#endif
+
 typedef struct lc_elem_s {
 	int32_t y;
 	int64_t i;

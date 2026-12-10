@@ -12,6 +12,8 @@ ifneq ($(verified_fast),)
 	verified_neon=1
 	idx_prefetch=1
 	fast_gzip=1
+	adaptive_band=1
+	neon_pad2x=1
 endif
 
 ifneq ($(aarch64),)
@@ -61,6 +63,33 @@ ifneq ($(LIBDEFLATE_PREFIX),)
 	INCLUDES+=-I$(LIBDEFLATE_PREFIX)/include
 	LIBS+=-L$(LIBDEFLATE_PREFIX)/lib -Wl,-rpath,$(LIBDEFLATE_PREFIX)/lib -ldeflate
 endif
+endif
+
+ifneq ($(adaptive_band),)
+	CFLAGS+=-DMM2_ADAPTIVE_BAND
+endif
+ifneq ($(adaptive_band_stats),)
+	CFLAGS+=-DMM2_ADAPTIVE_BAND_STATS
+endif
+ifneq ($(wfa2),)
+	CFLAGS+=-DMM2_WFA2
+	INCLUDES+=-I.
+	OBJS+=verified_fast/wfa2/ksw2_wfa2.o
+endif
+ifneq ($(sme2),)
+	CFLAGS+=-DMM2_SME2
+	INCLUDES+=-I.
+	OBJS+=verified_fast/sme2/ksw2_extd2_sme2.o
+else ifneq ($(neon_pad2x),)
+	CFLAGS+=-DMM2_NEON_PAD2X
+	INCLUDES+=-I.
+	OBJS+=verified_fast/sme2/ksw2_extd2_neon_pad2x.o
+endif
+ifneq ($(metal_gpu),)
+	CFLAGS+=-DMM2_METAL_GPU
+	INCLUDES+=-I.
+	OBJS+=verified_fast/metal/lchain_metal_host.o verified_fast/metal/ksw2_metal_host.o
+	LIBS+=-framework Metal -framework Foundation
 endif
 
 ifneq ($(asan),)
@@ -134,10 +163,28 @@ ksw2_extd2_neon.o:ksw2_extd2_sse.c ksw2.h kalloc.h
 ksw2_exts2_neon.o:ksw2_exts2_sse.c ksw2.h kalloc.h
 		$(CC) -c $(CFLAGS) $(CPPFLAGS) -DKSW_SSE2_ONLY -D__SSE2__ $(INCLUDES) $< -o $@
 
+# Apple Silicon Metal GPU targets (metal_gpu=1)
+
+verified_fast/metal/lchain_metal_lib.h:verified_fast/metal/lchain_metal.metal
+		xcrun -sdk macosx metal -fno-fast-math -c $< -o verified_fast/metal/lchain_metal.air
+		xcrun -sdk macosx metallib verified_fast/metal/lchain_metal.air -o verified_fast/metal/lchain_metal.metallib
+		(cd verified_fast/metal && xxd -i lchain_metal.metallib > lchain_metal_lib.h)
+
+verified_fast/metal/ksw2_metal_lib.h:verified_fast/metal/ksw2_metal.metal
+		xcrun -sdk macosx metal -fno-fast-math -c $< -o verified_fast/metal/ksw2_metal.air
+		xcrun -sdk macosx metallib verified_fast/metal/ksw2_metal.air -o verified_fast/metal/ksw2_metal.metallib
+		(cd verified_fast/metal && xxd -i ksw2_metal.metallib > ksw2_metal_lib.h)
+
+verified_fast/metal/lchain_metal_host.o:verified_fast/metal/lchain_metal_host.m verified_fast/metal/lchain_metal.h verified_fast/metal/lchain_metal_lib.h
+		$(CC) -O3 -Wall -Wextra -fobjc-arc -DMM2_METAL_EMBEDDED_LIB -I. -Iverified_fast/metal -c $< -o $@
+
+verified_fast/metal/ksw2_metal_host.o:verified_fast/metal/ksw2_metal_host.m verified_fast/metal/ksw2_metal.h verified_fast/metal/ksw2_metal_lib.h ksw2.h
+		$(CC) -O3 -Wall -Wextra -fobjc-arc -DMM2_METAL_EMBEDDED_LIB -I. -Iverified_fast/metal -c $< -o $@
+
 # other non-file targets
 
 clean:
-		rm -fr gmon.out *.o verified_fast/src/*.o verified_fast/fast_gzip/*.o a.out $(PROG) $(PROG_EXTRA) *~ *.a *.dSYM build dist mappy*.so mappy.c python/mappy.c mappy.egg* .eggs
+		rm -fr gmon.out *.o verified_fast/src/*.o verified_fast/fast_gzip/*.o verified_fast/wfa2/*.o verified_fast/sme2/*.o verified_fast/metal/*.o verified_fast/metal/*.air verified_fast/metal/*.metallib verified_fast/metal/*_lib.h a.out $(PROG) $(PROG_EXTRA) *~ *.a *.dSYM build dist mappy*.so mappy.c python/mappy.c mappy.egg* .eggs
 
 depend:
 		(LC_ALL=C; export LC_ALL; makedepend -Y -- $(CFLAGS) $(CPPFLAGS) -- *.c)

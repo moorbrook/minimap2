@@ -113,8 +113,9 @@ inline void update_lane_max(
 	}
 }
 
-template <bool SCORE_ONLY_FAST>
-inline void ksw_extd2_sram_v2_impl(
+template <bool SCORE_ONLY_FAST, bool USE_DEV_MEM,
+          typename CharPtr, typename IntPtr, typename Int4Ptr, typename Char4Ptr>
+inline void ksw_extd2_v2_impl(
 	device const Ksw2Task *tasks,
 	device const uchar    *q_all,
 	device const uchar    *t_all,
@@ -122,7 +123,7 @@ inline void ksw_extd2_sram_v2_impl(
 	device       Ksw2Res  *res_out,
 	uint                   n_tasks,
 	uint                   stride_t,   /* multiple of 16 >= max tlen_16 in batch */
-	threadgroup  char     *sram,       /* dynamic SRAM: 4*stride_t (H) + 7*stride_t (u,v,x,y,x2,y2,s) */
+	CharPtr                sram,       /* 4*stride_t (H) + 7*stride_t (u,v,x,y,x2,y2,s) */
 	uint                   task_id,
 	uint                   lane)
 {
@@ -195,24 +196,24 @@ inline void ksw_extd2_sram_v2_impl(
 		++long_thres;
 	const int long_diff = long_thres * (e - e2) - (q2 - q) - e2;
 
-	/* Partition dynamic threadgroup SRAM (all offsets 16-byte aligned since stride_t % 16 == 0) */
-	threadgroup int   *tg_H  = (threadgroup int *)sram;
-	threadgroup char  *tg_u  = sram + stride_t * 4u;
-	threadgroup char  *tg_v  = tg_u  + stride_t;
-	threadgroup char  *tg_x  = tg_v  + stride_t;
-	threadgroup char  *tg_y  = tg_x  + stride_t;
-	threadgroup char  *tg_x2 = tg_y  + stride_t;
-	threadgroup char  *tg_y2 = tg_x2 + stride_t;
-	threadgroup char  *tg_s  = tg_y2 + stride_t;
+	/* Partition scratch memory (all offsets 16-byte aligned since stride_t % 16 == 0) */
+	IntPtr   tg_H  = (IntPtr)sram;
+	CharPtr  tg_u  = sram + stride_t * 4u;
+	CharPtr  tg_v  = tg_u  + stride_t;
+	CharPtr  tg_x  = tg_v  + stride_t;
+	CharPtr  tg_y  = tg_x  + stride_t;
+	CharPtr  tg_x2 = tg_y  + stride_t;
+	CharPtr  tg_y2 = tg_x2 + stride_t;
+	CharPtr  tg_s  = tg_y2 + stride_t;
 
-	threadgroup int4  *tg_H4  = (threadgroup int4 *)tg_H;
-	threadgroup char4 *tg_u4  = (threadgroup char4 *)tg_u;
-	threadgroup char4 *tg_v4  = (threadgroup char4 *)tg_v;
-	threadgroup char4 *tg_x4  = (threadgroup char4 *)tg_x;
-	threadgroup char4 *tg_y4  = (threadgroup char4 *)tg_y;
-	threadgroup char4 *tg_x24 = (threadgroup char4 *)tg_x2;
-	threadgroup char4 *tg_y24 = (threadgroup char4 *)tg_y2;
-	threadgroup char4 *tg_s4  = (threadgroup char4 *)tg_s;
+	Int4Ptr  tg_H4  = (Int4Ptr)tg_H;
+	Char4Ptr tg_u4  = (Char4Ptr)tg_u;
+	Char4Ptr tg_v4  = (Char4Ptr)tg_v;
+	Char4Ptr tg_x4  = (Char4Ptr)tg_x;
+	Char4Ptr tg_y4  = (Char4Ptr)tg_y;
+	Char4Ptr tg_x24 = (Char4Ptr)tg_x2;
+	Char4Ptr tg_y24 = (Char4Ptr)tg_y2;
+	Char4Ptr tg_s4  = (Char4Ptr)tg_s;
 
 	const int4 neg_inf4 = int4(KSW_NEG_INF);
 	for (int t4 = (int)lane; t4 < tlen_4; t4 += 32) {
@@ -225,7 +226,7 @@ inline void ksw_extd2_sram_v2_impl(
 		tg_s4[t4]  = zero_v;
 		if (!approx_max) tg_H4[t4] = neg_inf4;
 	}
-	simdgroup_barrier(mem_flags::mem_threadgroup);
+	simdgroup_barrier(USE_DEV_MEM ? mem_flags::mem_device : mem_flags::mem_threadgroup);
 
 	device const uchar *query  = q_all + tk.q_off;
 	device const uchar *target = t_all + tk.t_off;
@@ -277,7 +278,7 @@ inline void ksw_extd2_sram_v2_impl(
 				tg_y2[r] = neg_qe2;
 				tg_u[r]  = (r == 0) ? neg_qe : (r < long_thres ? (char)(-e) : (r == long_thres ? (char)long_diff : (char)(-e2)));
 			}
-			simdgroup_barrier(mem_flags::mem_threadgroup);
+			simdgroup_barrier(USE_DEV_MEM ? mem_flags::mem_device : mem_flags::mem_threadgroup);
 		}
 
 		int s_end = generic_sc ? en0 : (st0 + (((en0 - st0) >> 4) + 1) * 16 - 1);
@@ -505,7 +506,7 @@ inline void ksw_extd2_sram_v2_impl(
 				tg_s[ts] = (sq == m1 || qt == m1) ? sc_N : ((sq == qt) ? sc_mch : sc_mis);
 			}
 		}
-		simdgroup_barrier(mem_flags::mem_threadgroup);
+		simdgroup_barrier(USE_DEV_MEM ? mem_flags::mem_device : mem_flags::mem_threadgroup);
 
 		bool stop_now = false;
 		if (!approx_max) {
@@ -594,8 +595,10 @@ kernel void ksw_extd2_sram_score_metal(
 	uint tg_id [[threadgroup_position_in_grid]],
 	uint lane  [[thread_index_in_simdgroup]])
 {
-	ksw_extd2_sram_v2_impl<true>(tasks, q_all, t_all, p_all, res_out,
-	                             n_tasks, stride_t, sram, tg_id, lane);
+	ksw_extd2_v2_impl<true, false,
+	                  threadgroup char *, threadgroup int *,
+	                  threadgroup int4 *, threadgroup char4 *>(
+		tasks, q_all, t_all, p_all, res_out, n_tasks, stride_t, sram, tg_id, lane);
 }
 
 kernel void ksw_extd2_sram_full_metal(
@@ -610,6 +613,28 @@ kernel void ksw_extd2_sram_full_metal(
 	uint tg_id [[threadgroup_position_in_grid]],
 	uint lane  [[thread_index_in_simdgroup]])
 {
-	ksw_extd2_sram_v2_impl<false>(tasks, q_all, t_all, p_all, res_out,
-	                              n_tasks, stride_t, sram, tg_id, lane);
+	ksw_extd2_v2_impl<false, false,
+	                  threadgroup char *, threadgroup int *,
+	                  threadgroup int4 *, threadgroup char4 *>(
+		tasks, q_all, t_all, p_all, res_out, n_tasks, stride_t, sram, tg_id, lane);
+}
+
+kernel void ksw_extd2_dev_full_metal(
+	device const Ksw2Task *tasks    [[buffer(0)]],
+	device const uchar    *q_all    [[buffer(1)]],
+	device const uchar    *t_all    [[buffer(2)]],
+	device       uchar    *p_all    [[buffer(3)]],
+	device       Ksw2Res  *res_out  [[buffer(4)]],
+	constant     uint     &n_tasks  [[buffer(5)]],
+	constant     uint     &stride_t [[buffer(6)]],
+	device       char     *scratch  [[buffer(7)]],
+	uint tg_id [[threadgroup_position_in_grid]],
+	uint lane  [[thread_index_in_simdgroup]])
+{
+	if (tg_id >= n_tasks) return;
+	device char *my_scratch = scratch + (ulong)tg_id * (ulong)stride_t * 11ul;
+	ksw_extd2_v2_impl<false, true,
+	                  device char *, device int *,
+	                  device int4 *, device char4 *>(
+		tasks, q_all, t_all, p_all, res_out, n_tasks, stride_t, my_scratch, tg_id, lane);
 }
