@@ -1,4 +1,8 @@
+#ifdef MM2_FAST_GZIP
+#include "verified_fast/fast_gzip/mm_fast_gz.h"
+#else
 #include <zlib.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
@@ -6,7 +10,11 @@
 #include "bseq.h"
 #include "kvec.h"
 #include "kseq.h"
+#ifdef MM2_FAST_GZIP
+KSEQ_INIT(mm_fgz_t*, mm_fgz_read)
+#else
 KSEQ_INIT2(, gzFile, gzread)
+#endif
 
 unsigned char seq_comp_table[256] = {
 	  0,   1,	2,	 3,	  4,   5,	6,	 7,	  8,   9,  10,	11,	 12,  13,  14,	15,
@@ -30,7 +38,11 @@ unsigned char seq_comp_table[256] = {
 #define CHECK_PAIR_THRES 1000000
 
 struct mm_bseq_file_s {
+#ifdef MM2_FAST_GZIP
+	mm_fgz_t *fp;
+#else
 	gzFile fp;
+#endif
 	kseq_t *ks;
 	mm_bseq1_t s;
 };
@@ -38,8 +50,12 @@ struct mm_bseq_file_s {
 mm_bseq_file_t *mm_bseq_open(const char *fn)
 {
 	mm_bseq_file_t *fp;
+#ifdef MM2_FAST_GZIP
+	mm_fgz_t *f = mm_fgz_open(fn);
+#else
 	gzFile f;
 	f = fn && strcmp(fn, "-")? gzopen(fn, "r") : gzdopen(0, "r");
+#endif
 	if (f == 0) return 0;
 	fp = (mm_bseq_file_t*)calloc(1, sizeof(mm_bseq_file_t));
 	fp->fp = f;
@@ -50,7 +66,11 @@ mm_bseq_file_t *mm_bseq_open(const char *fn)
 void mm_bseq_close(mm_bseq_file_t *fp)
 {
 	kseq_destroy(fp->ks);
+#ifdef MM2_FAST_GZIP
+	mm_fgz_close(fp->fp);
+#else
 	gzclose(fp->fp);
+#endif
 	free(fp);
 }
 

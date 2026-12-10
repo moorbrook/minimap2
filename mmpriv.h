@@ -88,6 +88,9 @@ void mm_write_junc(kstring_t *s, const mm_idx_t *mi, const mm_bseq1_t *t, const 
 // indexing related in index.c
 void mm_idxopt_init(mm_idxopt_t *opt);
 const uint64_t *mm_idx_get(const mm_idx_t *mi, uint64_t minier, int *n);
+#ifdef MM2_IDX_PREFETCH
+mm_seed_t *mm_idx_collect_seeds_prefetch(void *km, const mm_idx_t *mi, const mm128_v *mv, int32_t *n_m_);
+#endif
 int32_t mm_idx_cal_max_occ(const mm_idx_t *mi, float f);
 int mm_idx_getseq2(const mm_idx_t *mi, int is_rev, uint32_t rid, uint32_t st, uint32_t en, uint8_t *seq);
 mm_reg1_t *mm_gen_regs(void *km, uint32_t hash, int qlen, int n_u, uint64_t *u, mm128_t *a, int is_qstrand);

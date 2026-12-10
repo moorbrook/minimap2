@@ -1,7 +1,8 @@
 /*
  * lchain_metal_host.m — Objective-C Metal runtime bridge for batched exact chaining
  *
- * Uses MTLResourceStorageModeShared for zero-copy Apple Silicon unified memory.
+ * Uses a persistent 3-slot MTLResourceStorageModeShared buffer ring for zero-copy
+ * Apple Silicon unified memory and overlapped async GPU DP + multi-threaded CPU backtrack.
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -9,10 +10,23 @@
 #include <string.h>
 #include "lchain_metal.h"
 
+typedef struct {
+	id<MTLBuffer>        buf_tasks;
+	id<MTLBuffer>        buf_a;
+	id<MTLBuffer>        buf_f;
+	id<MTLBuffer>        buf_p;
+	id<MTLBuffer>        buf_v;
+	id<MTLCommandBuffer> inflight_cmd;
+	uint32_t             cap_tasks;
+	uint32_t             cap_n;
+} ring_slot_t;
+
 static id<MTLDevice>               g_device   = nil;
 static id<MTLCommandQueue>         g_queue    = nil;
 static id<MTLComputePipelineState> g_pipeline = nil;
 static char                        g_dev_name[128] = "uninitialized";
+static ring_slot_t                 g_ring[MM2_METAL_LCHAIN_RING_SLOTS];
+static uint32_t                    g_ring_cursor = 0;
 
 int mm2_metal_lchain_init(const char *shader_path)
 {
@@ -79,53 +93,102 @@ const char *mm2_metal_device_name(void)
 	return g_dev_name;
 }
 
-int mm2_metal_lchain_dp_batch(
+int mm2_metal_lchain_ring_acquire(
 	uint32_t n_tasks,
-	const mm2_metal_lchain_task_t *tasks,
 	uint32_t total_n,
-	const mm128_t *a_all,
-	int32_t *f_all,
-	int32_t *p_all,
-	int32_t *v_all,
-	double *gpu_ms_out)
+	mm2_metal_lchain_slot_t *slot_out)
 {
-	if (n_tasks == 0 || total_n == 0) return 0;
-	if (!g_pipeline) return -1;
+	if (!g_pipeline || !slot_out) return -1;
+	if (n_tasks == 0 || total_n == 0) return -2;
 
 	@autoreleasepool {
+		int idx = (int)(g_ring_cursor % MM2_METAL_LCHAIN_RING_SLOTS);
+		g_ring_cursor++;
+		ring_slot_t *rs = &g_ring[idx];
+
+		/* If this ring slot is still in flight on GPU, wait before reusing */
+		if (rs->inflight_cmd != nil) {
+			[rs->inflight_cmd waitUntilCompleted];
+			rs->inflight_cmd = nil;
+		}
+
 		MTLResourceOptions shared = MTLResourceStorageModeShared;
 
-		id<MTLBuffer> buf_tasks = [g_device newBufferWithBytes:tasks
-		                                                length:n_tasks * sizeof(mm2_metal_lchain_task_t)
-		                                               options:shared];
-		id<MTLBuffer> buf_a     = [g_device newBufferWithBytes:a_all
-		                                                length:total_n * sizeof(mm128_t)
-		                                               options:shared];
-		id<MTLBuffer> buf_f     = [g_device newBufferWithLength:total_n * sizeof(int32_t) options:shared];
-		id<MTLBuffer> buf_p     = [g_device newBufferWithLength:total_n * sizeof(int32_t) options:shared];
-		id<MTLBuffer> buf_v     = [g_device newBufferWithLength:total_n * sizeof(int32_t) options:shared];
+		if (rs->buf_tasks == nil || rs->cap_tasks < n_tasks) {
+			uint32_t cap = n_tasks + (n_tasks >> 2) + 16u;
+			rs->buf_tasks = [g_device newBufferWithLength:(size_t)cap * sizeof(mm2_metal_lchain_task_t)
+			                                      options:shared];
+			if (!rs->buf_tasks) return -3;
+			rs->cap_tasks = cap;
+		}
+
+		if (rs->buf_a == nil || rs->cap_n < total_n) {
+			uint32_t cap = total_n + (total_n >> 2) + 1024u;
+			rs->buf_a = [g_device newBufferWithLength:(size_t)cap * sizeof(mm128_t) options:shared];
+			rs->buf_f = [g_device newBufferWithLength:(size_t)cap * sizeof(int32_t) options:shared];
+			rs->buf_p = [g_device newBufferWithLength:(size_t)cap * sizeof(int32_t) options:shared];
+			rs->buf_v = [g_device newBufferWithLength:(size_t)cap * sizeof(int32_t) options:shared];
+			if (!rs->buf_a || !rs->buf_f || !rs->buf_p || !rs->buf_v) return -4;
+			rs->cap_n = cap;
+		}
+
+		slot_out->slot_idx = idx;
+		slot_out->n_tasks  = n_tasks;
+		slot_out->total_n  = total_n;
+		slot_out->tasks    = (mm2_metal_lchain_task_t *)[rs->buf_tasks contents];
+		slot_out->a        = (mm128_t *)[rs->buf_a contents];
+		slot_out->f        = (int32_t *)[rs->buf_f contents];
+		slot_out->p        = (int32_t *)[rs->buf_p contents];
+		slot_out->v        = (int32_t *)[rs->buf_v contents];
+		return 0;
+	}
+}
+
+int mm2_metal_lchain_ring_submit(mm2_metal_lchain_slot_t *slot)
+{
+	if (!g_pipeline || !slot) return -1;
+	if (slot->slot_idx < 0 || slot->slot_idx >= MM2_METAL_LCHAIN_RING_SLOTS) return -2;
+
+	@autoreleasepool {
+		ring_slot_t *rs = &g_ring[slot->slot_idx];
+		uint32_t n_tasks = slot->n_tasks;
 
 		id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
 		id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
 		[enc setComputePipelineState:g_pipeline];
-		[enc setBuffer:buf_tasks offset:0 atIndex:0];
-		[enc setBuffer:buf_a     offset:0 atIndex:1];
-		[enc setBuffer:buf_f     offset:0 atIndex:2];
-		[enc setBuffer:buf_p     offset:0 atIndex:3];
-		[enc setBuffer:buf_v     offset:0 atIndex:4];
+		[enc setBuffer:rs->buf_tasks offset:0 atIndex:0];
+		[enc setBuffer:rs->buf_a     offset:0 atIndex:1];
+		[enc setBuffer:rs->buf_f     offset:0 atIndex:2];
+		[enc setBuffer:rs->buf_p     offset:0 atIndex:3];
+		[enc setBuffer:rs->buf_v     offset:0 atIndex:4];
 		[enc setBytes:&n_tasks length:sizeof(uint32_t) atIndex:5];
 
 		/* 4 SIMD-groups (128 threads) per threadgroup -> 4 reads per threadgroup */
-		const NSUInteger sg_per_tg = 4;
+		const NSUInteger sg_per_tg  = 4;
 		const NSUInteger tg_threads = sg_per_tg * 32;
-		const NSUInteger num_tgs = (n_tasks + sg_per_tg - 1) / sg_per_tg;
+		const NSUInteger num_tgs    = (n_tasks + sg_per_tg - 1) / sg_per_tg;
 
 		[enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1)
 		    threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
 		[enc endEncoding];
 
 		[cmd commit];
+		rs->inflight_cmd = cmd;
+		return 0;
+	}
+}
+
+int mm2_metal_lchain_ring_wait(mm2_metal_lchain_slot_t *slot, double *gpu_ms_out)
+{
+	if (!slot || slot->slot_idx < 0 || slot->slot_idx >= MM2_METAL_LCHAIN_RING_SLOTS) return -1;
+
+	@autoreleasepool {
+		ring_slot_t *rs = &g_ring[slot->slot_idx];
+		id<MTLCommandBuffer> cmd = rs->inflight_cmd;
+		if (cmd == nil) return 0;
+
 		[cmd waitUntilCompleted];
+		rs->inflight_cmd = nil;
 
 		if ([cmd status] != MTLCommandBufferStatusCompleted) {
 			fprintf(stderr, "[METAL] Command buffer failed: %s\n",
@@ -137,10 +200,37 @@ int mm2_metal_lchain_dp_batch(
 			double gpu_s = [cmd GPUEndTime] - [cmd GPUStartTime];
 			*gpu_ms_out = gpu_s * 1000.0;
 		}
-
-		memcpy(f_all, [buf_f contents], total_n * sizeof(int32_t));
-		memcpy(p_all, [buf_p contents], total_n * sizeof(int32_t));
-		memcpy(v_all, [buf_v contents], total_n * sizeof(int32_t));
 		return 0;
 	}
+}
+
+int mm2_metal_lchain_dp_batch(
+	uint32_t n_tasks,
+	const mm2_metal_lchain_task_t *tasks,
+	uint32_t total_n,
+	const mm128_t *a_all,
+	int32_t *f_all,
+	int32_t *p_all,
+	int32_t *v_all,
+	double *gpu_ms_out)
+{
+	if (n_tasks == 0 || total_n == 0) return 0;
+
+	mm2_metal_lchain_slot_t slot;
+	int rc = mm2_metal_lchain_ring_acquire(n_tasks, total_n, &slot);
+	if (rc != 0) return rc;
+
+	memcpy(slot.tasks, tasks, (size_t)n_tasks * sizeof(mm2_metal_lchain_task_t));
+	memcpy(slot.a,     a_all, (size_t)total_n * sizeof(mm128_t));
+
+	rc = mm2_metal_lchain_ring_submit(&slot);
+	if (rc != 0) return rc;
+
+	rc = mm2_metal_lchain_ring_wait(&slot, gpu_ms_out);
+	if (rc != 0) return rc;
+
+	memcpy(f_all, slot.f, (size_t)total_n * sizeof(int32_t));
+	memcpy(p_all, slot.p, (size_t)total_n * sizeof(int32_t));
+	memcpy(v_all, slot.v, (size_t)total_n * sizeof(int32_t));
+	return 0;
 }

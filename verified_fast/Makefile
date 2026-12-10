@@ -18,7 +18,7 @@ LEAN_PROOFS := \
 	lean/WarpArgmaxEquiv.lean \
 	lean/NeonExtEquiv.lean
 
-.PHONY: verify proof-check abi-check diff-test metal-test clean
+.PHONY: verify proof-check abi-check diff-test metal-test ksw2-metal-test clean
 
 verify: proof-check abi-check diff-test
 	@echo "=== ALL VERIFICATION GATES PASSED ==="
@@ -62,5 +62,17 @@ metal/test_lchain_metal: proof-check metal/test_lchain_metal.o metal/lchain_meta
 metal-test: metal/test_lchain_metal
 	./metal/test_lchain_metal
 
+metal/ksw2_metal_host.o: metal/ksw2_metal_host.m metal/ksw2_metal.h $(ROOT)/ksw2.h
+	$(CC) -O3 -Wall -Wextra -fobjc-arc $(INC) -Imetal -c $< -o $@
+
+metal/test_ksw2_metal.o: metal/test_ksw2_metal.c metal/ksw2_metal.h $(ROOT)/ksw2.h
+	$(CC) $(CFLAGS) $(INC) -Imetal -c $< -o $@
+
+metal/test_ksw2_metal: metal/test_ksw2_metal.o metal/ksw2_metal_host.o $(ROOT)/libminimap2.a
+	$(CC) $(CFLAGS) metal/test_ksw2_metal.o metal/ksw2_metal_host.o $(LIBS) -framework Metal -framework Foundation -o $@
+
+ksw2-metal-test: metal/test_ksw2_metal
+	./metal/test_ksw2_metal
+
 clean:
-	rm -f src/lchain_soa_proto.o tests/diff_lchain.o diff_lchain metal/*.o metal/test_lchain_metal
+	rm -f src/lchain_soa_proto.o tests/diff_lchain.o diff_lchain metal/*.o metal/test_lchain_metal metal/test_ksw2_metal

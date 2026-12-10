@@ -29,6 +29,9 @@ void mm_seed_mz_flt(void *km, mm128_v *mv, int32_t q_occ_max, float q_occ_frac)
 
 mm_seed_t *mm_seed_collect_all(void *km, const mm_idx_t *mi, const mm128_v *mv, int32_t *n_m_)
 {
+#ifdef MM2_IDX_PREFETCH
+	return mm_idx_collect_seeds_prefetch(km, mi, mv, n_m_);
+#else
 	mm_seed_t *m;
 	size_t i;
 	int32_t k;
@@ -49,6 +52,7 @@ mm_seed_t *mm_seed_collect_all(void *km, const mm_idx_t *mi, const mm128_v *mv, 
 	}
 	*n_m_ = k;
 	return m;
+#endif
 }
 
 #define MAX_MAX_HIGH_OCC 128

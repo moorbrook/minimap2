@@ -100,6 +100,11 @@ typedef struct {
 	struct mm_idx_spsc_s *spsc;// splice score (hidden)
 	struct mm_idx_jjump_s *J;  // junctions to create jumps (hidden)
 	void *km, *h;
+#ifdef MM2_HUGEPAGE_INDEX
+	void *hp_slab;             // contiguous huge-page / mmap slab backing B, B[].h, B[].p, S
+	size_t hp_slab_size;       // mapped size of hp_slab
+	int hp_slab_method;        // mm_hp_method_t
+#endif
 } mm_idx_t;
 
 // minimap2 alignment

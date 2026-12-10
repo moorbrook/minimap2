@@ -2,6 +2,60 @@
 #include <stdlib.h>
 #include <string.h>
 #include "kalloc.h"
+#ifdef MM2_KALLOC_SLAB
+#include <pthread.h>
+#include "verified_fast/hugepages/mm_hugepage.h"
+
+#define MM2_KALLOC_POOL_MAX 32
+#define MM2_KALLOC_STD_NU   0x80000UL
+
+static pthread_mutex_t g_kalloc_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *g_kalloc_pool[MM2_KALLOC_POOL_MAX];
+static int g_kalloc_pool_n = 0;
+static size_t g_kalloc_std_bytes = 0;
+static mm_hp_method_t g_kalloc_std_method = MM_HP_METHOD_NONE;
+
+static void *kalloc_slab_pop(size_t bytes)
+{
+	void *p = NULL;
+	pthread_mutex_lock(&g_kalloc_pool_lock);
+	if (g_kalloc_pool_n > 0) {
+		p = g_kalloc_pool[--g_kalloc_pool_n];
+	}
+	pthread_mutex_unlock(&g_kalloc_pool_lock);
+	if (!p) {
+		mm_hp_info_t info;
+		p = mm_hp_alloc(bytes, &info);
+		if (p) {
+			pthread_mutex_lock(&g_kalloc_pool_lock);
+			if (g_kalloc_std_bytes == 0) {
+				g_kalloc_std_bytes = info.alloc_size;
+				g_kalloc_std_method = info.method;
+			}
+			pthread_mutex_unlock(&g_kalloc_pool_lock);
+		}
+	}
+	return p;
+}
+
+static void kalloc_slab_push(void *p)
+{
+	int stored = 0;
+	size_t sz = 0;
+	mm_hp_method_t meth = MM_HP_METHOD_NONE;
+	pthread_mutex_lock(&g_kalloc_pool_lock);
+	if (g_kalloc_pool_n < MM2_KALLOC_POOL_MAX) {
+		g_kalloc_pool[g_kalloc_pool_n++] = p;
+		stored = 1;
+	} else {
+		sz = g_kalloc_std_bytes;
+		meth = g_kalloc_std_method;
+	}
+	pthread_mutex_unlock(&g_kalloc_pool_lock);
+	if (!stored)
+		mm_hp_free(p, sz, meth);
+}
+#endif
 
 /* In kalloc, a *core* is a large chunk of contiguous memory. Each core is
  * associated with a master header, which keeps the size of the current core
@@ -56,6 +110,11 @@ void km_destroy(void *_km)
 	km_par = km->par;
 	for (p = km->core_head; p != NULL;) {
 		q = p->ptr;
+#ifdef MM2_KALLOC_SLAB
+		if (km_par == NULL && p->size == MM2_KALLOC_STD_NU)
+			kalloc_slab_push(p);
+		else
+#endif
 		kfree(km_par, p);
 		p = q;
 	}
@@ -68,6 +127,11 @@ static header_t *morecore(kmem_t *km, size_t nu)
 	size_t bytes, *p;
 	nu = (nu + 1 + (km->min_core_size - 1)) / km->min_core_size * km->min_core_size; /* the first +1 for core header */
 	bytes = nu * sizeof(header_t);
+#ifdef MM2_KALLOC_SLAB
+	if (km->par == NULL && nu == MM2_KALLOC_STD_NU)
+		q = (header_t*)kalloc_slab_pop(bytes);
+	else
+#endif
 	q = (header_t*)kmalloc(km->par, bytes);
 	if (!q) panic("[morecore] insufficient memory");
 	q->ptr = km->core_head, q->size = nu, km->core_head = q;

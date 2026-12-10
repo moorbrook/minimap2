@@ -8,6 +8,12 @@ PROG=		minimap2
 PROG_EXTRA=	sdust minimap2-lite
 LIBS=		-lm -lz -lpthread
 
+ifneq ($(verified_fast),)
+	verified_neon=1
+	idx_prefetch=1
+	fast_gzip=1
+endif
+
 ifneq ($(aarch64),)
 	arm_neon=1
 endif
@@ -30,6 +36,30 @@ ifneq ($(verified_neon),)
 	INCLUDES+=-I.
 	OBJS+=verified_fast/src/lchain_soa_proto.o
 endif
+endif
+endif
+
+ifneq ($(hugepage_index),)
+	CFLAGS+=-DMM2_HUGEPAGE_INDEX
+	INCLUDES+=-I.
+endif
+ifneq ($(idx_prefetch),)
+	CFLAGS+=-DMM2_IDX_PREFETCH
+	INCLUDES+=-I.
+endif
+ifneq ($(kalloc_slab),)
+	CFLAGS+=-DMM2_KALLOC_SLAB
+endif
+
+ifneq ($(fast_gzip),)
+	CFLAGS+=-DMM2_FAST_GZIP
+	INCLUDES+=-I.
+	OBJS+=verified_fast/fast_gzip/mm_fast_gz.o
+	LIBDEFLATE_PREFIX?=$(shell if [ -d /opt/homebrew/opt/libdeflate ]; then echo /opt/homebrew/opt/libdeflate; elif [ -d /usr/local/opt/libdeflate ]; then echo /usr/local/opt/libdeflate; elif pkg-config --exists libdeflate 2>/dev/null; then pkg-config --variable=prefix libdeflate; fi)
+ifneq ($(LIBDEFLATE_PREFIX),)
+	CFLAGS+=-DMM2_HAVE_LIBDEFLATE
+	INCLUDES+=-I$(LIBDEFLATE_PREFIX)/include
+	LIBS+=-L$(LIBDEFLATE_PREFIX)/lib -Wl,-rpath,$(LIBDEFLATE_PREFIX)/lib -ldeflate
 endif
 endif
 
@@ -107,7 +137,7 @@ ksw2_exts2_neon.o:ksw2_exts2_sse.c ksw2.h kalloc.h
 # other non-file targets
 
 clean:
-		rm -fr gmon.out *.o a.out $(PROG) $(PROG_EXTRA) *~ *.a *.dSYM build dist mappy*.so mappy.c python/mappy.c mappy.egg* .eggs
+		rm -fr gmon.out *.o verified_fast/src/*.o verified_fast/fast_gzip/*.o a.out $(PROG) $(PROG_EXTRA) *~ *.a *.dSYM build dist mappy*.so mappy.c python/mappy.c mappy.egg* .eggs
 
 depend:
 		(LC_ALL=C; export LC_ALL; makedepend -Y -- $(CFLAGS) $(CPPFLAGS) -- *.c)

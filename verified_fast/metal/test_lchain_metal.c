@@ -251,6 +251,65 @@ static void run_diff_suite(void)
 	free(tasks); free(a_all); free(f_all); free(p_all); free(v_all);
 }
 
+/* Multi-threaded CPU backtrack directly over zero-copy shared ring slot */
+typedef struct {
+	int tid, n_threads;
+	uint32_t n_reads;
+	const mm2_metal_lchain_task_t *tasks;
+	const mm128_t *a_all;
+	const int32_t *f_all;
+	const int32_t *p_all;
+	const int32_t *v_all;
+	int64_t chain_sum;
+} bt_lchain_worker_t;
+
+static void *bt_lchain_worker_fn(void *arg)
+{
+	bt_lchain_worker_t *w = (bt_lchain_worker_t *)arg;
+	int64_t sum = 0;
+	for (uint32_t r = (uint32_t)w->tid; r < w->n_reads; r += (uint32_t)w->n_threads) {
+		const mm2_metal_lchain_task_t *tk = &w->tasks[r];
+		int nu = 0;
+		uint64_t *u = 0;
+		mm128_t *res = finish_backtrack((int)tk->n, w->a_all + tk->offset,
+		                                w->f_all + tk->offset, w->p_all + tk->offset,
+		                                w->v_all + tk->offset, tk->bw, tk->is_cdna, 3, 40, &nu, &u);
+		sum += nu;
+		free(u);
+		free(res);
+	}
+	w->chain_sum = sum;
+	return 0;
+}
+
+static double run_bt_mt(int n_threads, uint32_t n_reads, const mm2_metal_lchain_task_t *tasks,
+                        const mm128_t *a_all, const int32_t *f_all, const int32_t *p_all,
+                        const int32_t *v_all, int64_t *sum_out)
+{
+	double t0 = now_sec();
+	int64_t total = 0;
+	if (n_threads <= 1) {
+		bt_lchain_worker_t w = {0, 1, n_reads, tasks, a_all, f_all, p_all, v_all, 0};
+		bt_lchain_worker_fn(&w);
+		total = w.chain_sum;
+	} else {
+		pthread_t *th = (pthread_t *)malloc((size_t)n_threads * sizeof(pthread_t));
+		bt_lchain_worker_t *ws = (bt_lchain_worker_t *)malloc((size_t)n_threads * sizeof(bt_lchain_worker_t));
+		for (int i = 0; i < n_threads; ++i) {
+			ws[i] = (bt_lchain_worker_t){i, n_threads, n_reads, tasks, a_all, f_all, p_all, v_all, 0};
+			pthread_create(&th[i], 0, bt_lchain_worker_fn, &ws[i]);
+		}
+		for (int i = 0; i < n_threads; ++i) {
+			pthread_join(th[i], 0);
+			total += ws[i].chain_sum;
+		}
+		free(th);
+		free(ws);
+	}
+	if (sum_out) *sum_out = total;
+	return now_sec() - t0;
+}
+
 static void run_bench(const char *label, uint32_t n_reads, uint32_t anchors_per_read, int max_iter)
 {
 	uint64_t rng = 0x123456789abcdef0ULL ^ ((uint64_t)n_reads << 16) ^ anchors_per_read;
@@ -275,60 +334,102 @@ static void run_bench(const char *label, uint32_t n_reads, uint32_t anchors_per_
 		gen_anchors(&rng, a_all + tasks[r].offset, (int)anchors_per_read, 1, 0);
 	}
 
-	/* Warmup GPU */
+	/* Warmup all 3 persistent ring slots */
 	double gpu_ms = 0.0;
-	int rc = mm2_metal_lchain_dp_batch(n_reads, tasks, total_n, a_all, f_all, p_all, v_all, &gpu_ms);
-	assert(rc == 0);
+	for (int s = 0; s < MM2_METAL_LCHAIN_RING_SLOTS; ++s) {
+		mm2_metal_lchain_slot_t slot;
+		assert(mm2_metal_lchain_ring_acquire(n_reads, total_n, &slot) == 0);
+		memcpy(slot.tasks, tasks, (size_t)n_reads * sizeof(*tasks));
+		memcpy(slot.a,     a_all, (size_t)total_n * sizeof(mm128_t));
+		assert(mm2_metal_lchain_ring_submit(&slot) == 0);
+		assert(mm2_metal_lchain_ring_wait(&slot, &gpu_ms) == 0);
+	}
 
-	/* Measure Metal GPU (DP + CPU backtrack end-to-end vs pure DP) */
-	double t_gpu_wall = 1e9, t_gpu_kernel = 1e9, t_gpu_bt = 0.0;
+	/* Measure persistent zero-copy GPU DP wall (best of 3) */
+	double t_gpu_wall = 1e9, t_gpu_kernel = 1e9;
+	mm2_metal_lchain_slot_t last_slot;
 	for (int rep = 0; rep < 3; ++rep) {
 		double t0 = now_sec();
-		rc = mm2_metal_lchain_dp_batch(n_reads, tasks, total_n, a_all, f_all, p_all, v_all, &gpu_ms);
-		assert(rc == 0);
+		assert(mm2_metal_lchain_ring_acquire(n_reads, total_n, &last_slot) == 0);
+		memcpy(last_slot.tasks, tasks, (size_t)n_reads * sizeof(*tasks));
+		memcpy(last_slot.a,     a_all, (size_t)total_n * sizeof(mm128_t));
+		assert(mm2_metal_lchain_ring_submit(&last_slot) == 0);
+		assert(mm2_metal_lchain_ring_wait(&last_slot, &gpu_ms) == 0);
 		double dt = now_sec() - t0;
 		if (dt < t_gpu_wall) t_gpu_wall = dt;
 		if (gpu_ms * 1e-3 < t_gpu_kernel) t_gpu_kernel = gpu_ms * 1e-3;
 	}
-	/* Measure CPU backtrack for all reads + verify 0-diff on read 0 and last read */
-	double tb0 = now_sec();
-	for (uint32_t r = 0; r < n_reads; ++r) {
-		int nu_g = 0; uint64_t *u_g = 0;
-		mm128_t *rg = finish_backtrack((int)anchors_per_read, a_all + tasks[r].offset,
-		                               f_all + tasks[r].offset, p_all + tasks[r].offset,
-		                               v_all + tasks[r].offset, 500, 0, 3, 40, &nu_g, &u_g);
-		if (r == 0 || r == n_reads - 1) {
-			mm128_t *ac = (mm128_t *)malloc((size_t)anchors_per_read * sizeof(mm128_t));
-			memcpy(ac, a_all + tasks[r].offset, (size_t)anchors_per_read * sizeof(mm128_t));
-			int nu_c = 0; uint64_t *u_c = 0;
-			mm128_t *rc_a = mg_lchain_dp(5000, 5000, 500, max_iter, max_iter, 3, 40,
-			                             0.01f * 15.0f, 0.0f, 0, 1, anchors_per_read, ac, &nu_c, &u_c, 0);
-			assert(compare_chains(nu_c, u_c, rc_a, nu_g, u_g, rg) == 0);
-			free(u_c); free(rc_a);
-		}
-		free(u_g); free(rg);
+
+	/* Verify 0-diff on read 0 and last read directly from zero-copy slot */
+	for (int k = 0; k < 2; ++k) {
+		uint32_t r = (k == 0) ? 0 : (n_reads - 1);
+		int nu_g = 0, nu_c = 0; uint64_t *u_g = 0, *u_c = 0;
+		mm128_t *rg = finish_backtrack((int)anchors_per_read, last_slot.a + tasks[r].offset,
+		                               last_slot.f + tasks[r].offset, last_slot.p + tasks[r].offset,
+		                               last_slot.v + tasks[r].offset, 500, 0, 3, 40, &nu_g, &u_g);
+		mm128_t *ac = (mm128_t *)malloc((size_t)anchors_per_read * sizeof(mm128_t));
+		memcpy(ac, a_all + tasks[r].offset, (size_t)anchors_per_read * sizeof(mm128_t));
+		mm128_t *rc_a = mg_lchain_dp(5000, 5000, 500, max_iter, max_iter, 3, 40,
+		                             0.01f * 15.0f, 0.0f, 0, 1, anchors_per_read, ac, &nu_c, &u_c, 0);
+		assert(compare_chains(nu_c, u_c, rc_a, nu_g, u_g, rg) == 0);
+		free(u_c); free(rc_a); free(u_g); free(rg);
 	}
-	t_gpu_bt = now_sec() - tb0;
+
+	/* Measure 1T and 8T CPU backtrack directly on zero-copy shared slot */
+	int64_t sum1 = 0, sum8 = 0;
+	double t_bt_1t = run_bt_mt(1, n_reads, last_slot.tasks, last_slot.a, last_slot.f, last_slot.p, last_slot.v, &sum1);
+	double t_bt_8t = run_bt_mt(8, n_reads, last_slot.tasks, last_slot.a, last_slot.f, last_slot.p, last_slot.v, &sum8);
+	assert(sum1 == sum8);
+
+	/* Measure overlapped multi-batch pipeline (4 batches: GPU batch k+1 overlapped with 8T CPU BT of batch k) */
+	const int N_PIPE = 4;
+	mm2_metal_lchain_slot_t pipe_slots[4];
+	double t_pipe0 = now_sec();
+	/* Submit batch 0 */
+	assert(mm2_metal_lchain_ring_acquire(n_reads, total_n, &pipe_slots[0]) == 0);
+	memcpy(pipe_slots[0].tasks, tasks, (size_t)n_reads * sizeof(*tasks));
+	memcpy(pipe_slots[0].a,     a_all, (size_t)total_n * sizeof(mm128_t));
+	assert(mm2_metal_lchain_ring_submit(&pipe_slots[0]) == 0);
+	for (int b = 0; b < N_PIPE; ++b) {
+		assert(mm2_metal_lchain_ring_wait(&pipe_slots[b], NULL) == 0);
+		if (b + 1 < N_PIPE) {
+			assert(mm2_metal_lchain_ring_acquire(n_reads, total_n, &pipe_slots[b + 1]) == 0);
+			memcpy(pipe_slots[b + 1].tasks, tasks, (size_t)n_reads * sizeof(*tasks));
+			memcpy(pipe_slots[b + 1].a,     a_all, (size_t)total_n * sizeof(mm128_t));
+			assert(mm2_metal_lchain_ring_submit(&pipe_slots[b + 1]) == 0);
+		}
+		int64_t bsum = 0;
+		run_bt_mt(8, n_reads, pipe_slots[b].tasks, pipe_slots[b].a,
+		          pipe_slots[b].f, pipe_slots[b].p, pipe_slots[b].v, &bsum);
+		assert(bsum == sum8);
+	}
+	double t_pipe_per_batch = (now_sec() - t_pipe0) / (double)N_PIPE;
 
 	double t_cpu_stock_1t = run_cpu_batch(1, (int)n_reads, tasks, a_all, 0);
 	double t_cpu_neon_1t  = run_cpu_batch(1, (int)n_reads, tasks, a_all, 1);
 	double t_cpu_stock_8t = run_cpu_batch(8, (int)n_reads, tasks, a_all, 0);
 	double t_cpu_neon_8t  = run_cpu_batch(8, (int)n_reads, tasks, a_all, 1);
 
-	double t_gpu_e2e = t_gpu_wall + t_gpu_bt;
+	double t_gpu_e2e_1t = t_gpu_wall + t_bt_1t;
+	double t_gpu_e2e_8t = t_gpu_wall + t_bt_8t;
 	printf("\n=== BENCHMARK: %s (%u reads x %u anchors = %u total, max_iter=%d) ===\n",
 	       label, n_reads, anchors_per_read, total_n, max_iter);
-	printf("  Stock CPU (1T)               : %7.3fs  (1.00x)\n", t_cpu_stock_1t);
-	printf("  Verified NEON SoA (1T)       : %7.3fs  (%.2fx vs Stock 1T)\n",
+	printf("  Stock CPU (1T)                    : %7.3fs  (1.00x)\n", t_cpu_stock_1t);
+	printf("  Verified NEON SoA (1T)            : %7.3fs  (%.2fx vs Stock 1T)\n",
 	       t_cpu_neon_1t, t_cpu_stock_1t / t_cpu_neon_1t);
-	printf("  Stock CPU (8T)               : %7.3fs  (%.2fx vs Stock 1T)\n",
+	printf("  Stock CPU (8T)                    : %7.3fs  (%.2fx vs Stock 1T)\n",
 	       t_cpu_stock_8t, t_cpu_stock_1t / t_cpu_stock_8t);
-	printf("  Verified NEON SoA (8T)       : %7.3fs  (%.2fx vs Stock 1T)\n",
+	printf("  Verified NEON SoA (8T)            : %7.3fs  (%.2fx vs Stock 1T)\n",
 	       t_cpu_neon_8t, t_cpu_stock_1t / t_cpu_neon_8t);
-	printf("  Metal GPU (DP wall)          : %7.3fs  (%.2fx vs Stock 1T | %.2fx vs Stock 8T | pure GPU=%.3fs)\n",
+	printf("  Metal GPU Ring (DP wall)          : %7.3fs  (%.2fx vs Stock 1T | %.2fx vs Stock 8T | pure GPU=%.3fs)\n",
 	       t_gpu_wall, t_cpu_stock_1t / t_gpu_wall, t_cpu_stock_8t / t_gpu_wall, t_gpu_kernel);
-	printf("  Metal GPU + CPU Backtrack    : %7.3fs  (%.2fx vs Stock 1T | %.2fx vs Stock 8T | 0-diff verified)\n",
-	       t_gpu_e2e, t_cpu_stock_1t / t_gpu_e2e, t_cpu_stock_8t / t_gpu_e2e);
+	printf("  Metal GPU + 1T CPU Backtrack      : %7.3fs  (%.2fx vs Stock 1T | %.2fx vs Stock 8T | BT=%.3fs)\n",
+	       t_gpu_e2e_1t, t_cpu_stock_1t / t_gpu_e2e_1t, t_cpu_stock_8t / t_gpu_e2e_1t, t_bt_1t);
+	printf("  Metal GPU + 8T CPU Backtrack      : %7.3fs  (%.2fx vs Stock 1T | %.2fx vs Stock 8T | BT=%.3fs)\n",
+	       t_gpu_e2e_8t, t_cpu_stock_1t / t_gpu_e2e_8t, t_cpu_stock_8t / t_gpu_e2e_8t, t_bt_8t);
+	printf("  Metal Ring Overlapped (GPU+8T BT) : %7.3fs  (%.2fx vs Stock 1T | %.2fx vs Stock 8T | %.2fx vs NEON 8T | 0-diff)\n",
+	       t_pipe_per_batch, t_cpu_stock_1t / t_pipe_per_batch, t_cpu_stock_8t / t_pipe_per_batch,
+	       t_cpu_neon_8t / t_pipe_per_batch);
 
 	free(tasks); free(a_all); free(f_all); free(p_all); free(v_all);
 }

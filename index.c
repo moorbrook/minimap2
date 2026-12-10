@@ -15,6 +15,12 @@
 #include "ksw2.h"
 #include "kvec.h"
 #include "khash.h"
+#ifdef MM2_IDX_PREFETCH
+#include "kalloc.h"
+#endif
+#ifdef MM2_HUGEPAGE_INDEX
+#include "verified_fast/hugepages/mm_hugepage.h"
+#endif
 
 #define idx_hash(a) ((a)>>1)
 #define idx_eq(a, b) ((a)>>1 == (b)>>1)
@@ -64,6 +70,19 @@ void mm_idx_destroy(mm_idx_t *mi)
 	uint32_t i;
 	if (mi == 0) return;
 	if (mi->h) kh_destroy(str, (khash_t(str)*)mi->h);
+#ifdef MM2_HUGEPAGE_INDEX
+	if (mi->hp_slab) {
+		if (mi->B) {
+			for (i = 0; i < 1U<<mi->b; ++i)
+				free(mi->B[i].a.a);
+		}
+		mm_hp_free(mi->hp_slab, mi->hp_slab_size, (mm_hp_method_t)mi->hp_slab_method);
+		mi->B = 0;
+		mi->S = 0;
+		mi->hp_slab = 0;
+		mi->hp_slab_size = 0;
+	} else
+#endif
 	if (mi->B) {
 		for (i = 0; i < 1U<<mi->b; ++i) {
 			free(mi->B[i].p);
@@ -108,6 +127,111 @@ const uint64_t *mm_idx_get(const mm_idx_t *mi, uint64_t minier, int *n)
 		return &b->p[kh_val(h, k)>>32];
 	}
 }
+
+#ifdef MM2_IDX_PREFETCH
+static inline const uint64_t *mm_idx_get_inline(const mm_idx_t *mi, uint64_t minier, int mask, int *n)
+{
+	khint_t k;
+	const mm_idx_bucket_t *b = &mi->B[minier & mask];
+	const idxhash_t *h = (const idxhash_t*)b->h;
+	*n = 0;
+	if (h == 0) return 0;
+	k = kh_get(idx, h, minier >> mi->b << 1);
+	if (k == kh_end(h)) return 0;
+	if (kh_key(h, k) & 1) {
+		*n = 1;
+		return &kh_val(h, k);
+	} else {
+		*n = (uint32_t)kh_val(h, k);
+		return &b->p[kh_val(h, k) >> 32];
+	}
+}
+
+mm_seed_t *mm_idx_collect_seeds_prefetch(void *km, const mm_idx_t *mi, const mm128_v *mv, int32_t *n_m_)
+{
+	const size_t n = mv->n;
+	const int b_shift = mi->b;
+	const int mask = (1 << b_shift) - 1;
+	const mm128_t *a = mv->a;
+	mm_seed_t *m = (mm_seed_t*)kmalloc(km, n * sizeof(mm_seed_t));
+	size_t i;
+	int32_t k = 0;
+
+	/* 3-stage software-pipelined prefetch:
+	 *   Stage 1 (i + D1): prefetch mi->B[bucket]
+	 *   Stage 2 (i + D2): prefetch b->h (idxhash_t metadata)
+	 *   Stage 3 (i + D3): prefetch h->flags[slot>>4], h->keys[slot], h->vals[slot]
+	 *   Stage 4 (i):      execute kh_get probe with all 3 levels in cache
+	 */
+	const size_t D1 = 24, D2 = 16, D3 = 8;
+
+	if (n >= 8) {
+		size_t lim1 = n < D1 ? n : D1;
+		size_t lim2 = n < D2 ? n : D2;
+		size_t lim3 = n < D3 ? n : D3;
+		for (i = 0; i < lim1; ++i) {
+			uint64_t minier = a[i].x >> 8;
+			__builtin_prefetch(&mi->B[minier & mask], 0, 1);
+		}
+		for (i = 0; i < lim2; ++i) {
+			uint64_t minier = a[i].x >> 8;
+			const void *hp = mi->B[minier & mask].h;
+			if (hp) __builtin_prefetch(hp, 0, 1);
+		}
+		for (i = 0; i < lim3; ++i) {
+			uint64_t minier = a[i].x >> 8;
+			const idxhash_t *h = (const idxhash_t*)mi->B[minier & mask].h;
+			if (h && h->n_buckets) {
+				khint_t slot = (khint_t)(minier >> b_shift) & (h->n_buckets - 1);
+				__builtin_prefetch(&h->flags[slot >> 4], 0, 1);
+				__builtin_prefetch(&h->keys[slot], 0, 1);
+				__builtin_prefetch(&h->vals[slot], 0, 1);
+			}
+		}
+	}
+
+	for (i = 0; i < n; ++i) {
+		const uint64_t *cr;
+		mm_seed_t *q;
+		const mm128_t *p = &a[i];
+		uint64_t minier = p->x >> 8;
+		uint32_t q_pos = (uint32_t)p->y, q_span = p->x & 0xff;
+		int t;
+
+		if (n >= 8) {
+			if (i + D1 < n) {
+				uint64_t m1 = a[i + D1].x >> 8;
+				__builtin_prefetch(&mi->B[m1 & mask], 0, 1);
+			}
+			if (i + D2 < n) {
+				uint64_t m2 = a[i + D2].x >> 8;
+				const void *hp = mi->B[m2 & mask].h;
+				if (hp) __builtin_prefetch(hp, 0, 1);
+			}
+			if (i + D3 < n) {
+				uint64_t m3 = a[i + D3].x >> 8;
+				const idxhash_t *h3 = (const idxhash_t*)mi->B[m3 & mask].h;
+				if (h3 && h3->n_buckets) {
+					khint_t slot = (khint_t)(m3 >> b_shift) & (h3->n_buckets - 1);
+					__builtin_prefetch(&h3->flags[slot >> 4], 0, 1);
+					__builtin_prefetch(&h3->keys[slot], 0, 1);
+					__builtin_prefetch(&h3->vals[slot], 0, 1);
+				}
+			}
+		}
+
+		cr = mm_idx_get_inline(mi, minier, mask, &t);
+		if (t == 0) continue;
+		q = &m[k++];
+		q->q_pos = q_pos, q->q_span = q_span, q->cr = cr, q->n = t, q->seg_id = p->y >> 32;
+		q->is_tandem = q->flt = 0;
+		if (i > 0 && minier == a[i - 1].x >> 8) q->is_tandem = 1;
+		if (i < n - 1 && minier == a[i + 1].x >> 8) q->is_tandem = 1;
+	}
+	*n_m_ = k;
+	return m;
+}
+#endif
 
 void mm_idx_stat(const mm_idx_t *mi)
 {
@@ -277,9 +401,147 @@ static void worker_post(void *g, long i, int tid)
 	b->a.n = b->a.m = 0, b->a.a = 0;
 }
  
+#ifdef MM2_HUGEPAGE_INDEX
+static void mm_idx_consolidate_slab(mm_idx_t *mi)
+{
+	uint32_t i, n_buckets_top = 1U << mi->b;
+	uint64_t sum_len = 0;
+	size_t total = 0, off = 0, s_bytes = 0;
+	uint8_t *slab;
+	mm_idx_bucket_t *new_B;
+	uint32_t *new_S = 0;
+	mm_hp_info_t hp_info;
+
+	if (!mi || !mi->B || mi->hp_slab) return;
+
+	for (i = 0; i < mi->n_seq; ++i)
+		sum_len += mi->seq[i].len;
+	if (!(mi->flag & MM_I_NO_SEQ) && mi->S && sum_len > 0)
+		s_bytes = ((sum_len + 7) / 8) * 4;
+
+	/* 1. Compute exact slab size: B[] + per-bucket (idxhash_t, flags, keys, vals, p) + S[] */
+	total += mm_hp_round_up((size_t)n_buckets_top * sizeof(mm_idx_bucket_t), 64);
+	for (i = 0; i < n_buckets_top; ++i) {
+		mm_idx_bucket_t *b = &mi->B[i];
+		idxhash_t *h = (idxhash_t*)b->h;
+		if (h) {
+			total += mm_hp_round_up(sizeof(idxhash_t), 16);
+			if (h->flags)
+				total += mm_hp_round_up((size_t)__ac_fsize(h->n_buckets) * sizeof(khint32_t), 16);
+			if (h->keys)
+				total += mm_hp_round_up((size_t)h->n_buckets * sizeof(uint64_t), 16);
+			if (h->vals)
+				total += mm_hp_round_up((size_t)h->n_buckets * sizeof(uint64_t), 16);
+		}
+		if (b->n > 0 && b->p)
+			total += mm_hp_round_up((size_t)b->n * sizeof(uint64_t), 16);
+	}
+	total = mm_hp_round_up(total, 64);
+	if (s_bytes > 0)
+		total += mm_hp_round_up(s_bytes, 64);
+
+	slab = (uint8_t*)mm_hp_alloc(total, &hp_info);
+	if (!slab) return; /* graceful fallback to stock heap allocations */
+
+	/* 2. Copy B[] */
+	new_B = (mm_idx_bucket_t*)(slab + off);
+	memcpy(new_B, mi->B, (size_t)n_buckets_top * sizeof(mm_idx_bucket_t));
+	off += mm_hp_round_up((size_t)n_buckets_top * sizeof(mm_idx_bucket_t), 64);
+
+	/* 3. Hot-cold tiered slab packing:
+	 *    Tier 2: all idxhash_t structs packed contiguously (~640 KiB, fits in L2 + ~40 16 KiB pages)
+	 *    Tier 3: all h->flags arrays packed contiguously (~8 MiB, fits in SLC + ~512 16 KiB pages)
+	 *    Tier 4: all h->keys, h->vals, b->p arrays
+	 *    (Avoids scattering hot metadata across 16,384 separate 16 KiB pages!)
+	 */
+	for (i = 0; i < n_buckets_top; ++i) {
+		idxhash_t *old_h = (idxhash_t*)mi->B[i].h;
+		if (old_h) {
+			idxhash_t *nh = (idxhash_t*)(slab + off);
+			*nh = *old_h;
+			off += mm_hp_round_up(sizeof(idxhash_t), 16);
+			new_B[i].h = nh;
+		}
+	}
+	for (i = 0; i < n_buckets_top; ++i) {
+		idxhash_t *old_h = (idxhash_t*)mi->B[i].h;
+		if (old_h && old_h->flags) {
+			idxhash_t *nh = (idxhash_t*)new_B[i].h;
+			size_t sz = (size_t)__ac_fsize(old_h->n_buckets) * sizeof(khint32_t);
+			nh->flags = (khint32_t*)(slab + off);
+			memcpy(nh->flags, old_h->flags, sz);
+			off += mm_hp_round_up(sz, 16);
+		}
+	}
+	for (i = 0; i < n_buckets_top; ++i) {
+		mm_idx_bucket_t *old_b = &mi->B[i];
+		mm_idx_bucket_t *nb = &new_B[i];
+		idxhash_t *old_h = (idxhash_t*)old_b->h;
+		if (old_h) {
+			idxhash_t *nh = (idxhash_t*)nb->h;
+			if (old_h->keys) {
+				size_t sz = (size_t)old_h->n_buckets * sizeof(uint64_t);
+				nh->keys = (uint64_t*)(slab + off);
+				memcpy(nh->keys, old_h->keys, sz);
+				off += mm_hp_round_up(sz, 16);
+			}
+			if (old_h->vals) {
+				size_t sz = (size_t)old_h->n_buckets * sizeof(uint64_t);
+				nh->vals = (uint64_t*)(slab + off);
+				memcpy(nh->vals, old_h->vals, sz);
+				off += mm_hp_round_up(sz, 16);
+			}
+			kh_destroy(idx, old_h);
+		}
+		if (old_b->n > 0 && old_b->p) {
+			size_t sz = (size_t)old_b->n * sizeof(uint64_t);
+			nb->p = (uint64_t*)(slab + off);
+			memcpy(nb->p, old_b->p, sz);
+			off += mm_hp_round_up(sz, 16);
+			free(old_b->p);
+		} else if (old_b->p) {
+			free(old_b->p);
+			nb->p = 0;
+		}
+	}
+
+	/* 4. Copy 4-bit packed reference S[] */
+	off = mm_hp_round_up(off, 64);
+	if (s_bytes > 0) {
+		new_S = (uint32_t*)(slab + off);
+		memcpy(new_S, mi->S, s_bytes);
+		off += mm_hp_round_up(s_bytes, 64);
+		free(mi->S);
+		mi->S = new_S;
+	} else if (mi->S) {
+		free(mi->S);
+		mi->S = 0;
+	}
+
+	free(mi->B);
+	mi->B = new_B;
+	mi->hp_slab = slab;
+	mi->hp_slab_size = hp_info.alloc_size;
+	mi->hp_slab_method = (int)hp_info.method;
+
+	if (getenv("MM2_HP_VERBOSE")) {
+		fprintf(stderr, "[MM2_HP] consolidated slab=%.2f MiB (mapped=%.2f MiB) method=%s superpage_errno=%d (%s) buckets=%u\n",
+		        (double)total / (1024.0 * 1024.0),
+		        (double)hp_info.alloc_size / (1024.0 * 1024.0),
+		        mm_hp_method_name(hp_info.method),
+		        hp_info.superpage_errno,
+		        hp_info.superpage_errno ? strerror(hp_info.superpage_errno) : "ok",
+		        n_buckets_top);
+	}
+}
+#endif
+
 static void mm_idx_post(mm_idx_t *mi, int n_threads)
 {
 	kt_for(n_threads, worker_post, mi, 1<<mi->b);
+#ifdef MM2_HUGEPAGE_INDEX
+	mm_idx_consolidate_slab(mi);
+#endif
 }
 
 /******************
@@ -565,6 +827,9 @@ mm_idx_t *mm_idx_load(FILE *fp)
 		mi->S = (uint32_t*)malloc((sum_len + 7) / 8 * 4);
 		fread(mi->S, 4, (sum_len + 7) / 8, fp);
 	}
+#ifdef MM2_HUGEPAGE_INDEX
+	mm_idx_consolidate_slab(mi);
+#endif
 	return mi;
 }
 

@@ -4,17 +4,18 @@
 
 ### Measured Speedups (Apple Silicon M5 Pro, `0-diff` vs. Stock `minimap2`)
 
-| Benchmark | Stock `minimap2` | Verified Fast | Speedup | Equivalence |
+| Benchmark | Stock `minimap2` | Verified Fast (`verified_fast=1` / Metal) | Speedup | Equivalence |
 |---|---|---|---|---|
-| **Metal GPU chaining** (`256×1500` reads, `max_skip=5000`, DP wall) | `0.207s` (1T) / `0.030s` (8T) | **`0.005s`** (M5 Pro GPU) | **39.3×** (vs 1T) / **5.6×** (vs 8T) | 120/120 + batch 0-diff |
-| **Metal GPU chaining** (`128×4000` reads, `max_skip=5000`, DP wall) | `0.285s` (1T) / `0.041s` (8T) | **`0.011s`** (M5 Pro GPU) | **26.7×** (vs 1T) / **3.8×** (vs 8T) | 120/120 + batch 0-diff |
-| CPU NEON chaining kernel (`n=40k`, default `max_skip=25`) | `0.006s` | `0.004s` | **1.47×** | 260/260 0-diff |
-| CPU NEON chaining kernel (`n=40k`, `max_skip=5000`) | `0.023s` | `0.010s` | **2.36×** | 260/260 0-diff |
-| End-to-end `-x map-ont -a -t 1` (120 × 20 kb reads) | `0.318s` | `0.269s` | **1.18×** | 0-diff SAM |
-| End-to-end `-x map-ont --max-chain-skip 5000 -t 1` | `0.362s` | `0.287s` | **1.26×** | 0-diff SAM |
-| End-to-end `-x asm20 -a -t 1` (80 × 25 kb + SVs) | `3.113s` | `2.567s` | **1.21×** | 0-diff SAM |
-| End-to-end `-x asm20 --max-chain-skip 5000 -t 1` | `3.102s` | `2.541s` | **1.22×** | 0-diff SAM |
-| End-to-end `-x asm20 -a -t 4` (80 × 25 kb + SVs) | `0.988s` | `0.829s` | **1.19×** | 0-diff SAM |
+| **Metal GPU Ring chaining** (`256×1500` reads, overlapped GPU+8T BT) | `0.199s` (1T) / `0.030s` (8T) | **`0.005s`** (M5 Pro GPU+8T) | **39.5×** (1T) / **5.95×** (8T) | 120/120 0-diff |
+| **Metal GPU Ring chaining** (`128×4000` reads, overlapped GPU+8T BT) | `0.280s` (1T) / `0.042s` (8T) | **`0.011s`** (M5 Pro GPU+8T) | **26.3×** (1T) / **3.96×** (8T) | 120/120 0-diff |
+| **Metal GPU `ksw_extd2`** (`1024×512`, `WITH_CIGAR`, `w=500`) | `0.124s` (1T) / `0.019s` (8T) | **`0.017s`** (kernel) / `0.020s` (E2E) | **7.16×** (1T) / **1.12×** (8T) | 200/200 0-diff |
+| **Inter-task 16-way NEON `ksw_extd2`** (`2048×32 bp` gap-fills) | `2.64 ms` | **`1.57 ms`** | **1.68×** (vs stock) / **2.36×** (vs intra-NEON) | 263 + 22,528 0-diff |
+| **3-stage `idx_prefetch`** (`mm_seed_collect_all`, 100 Mbp index) | `26.0 ns/lookup` | **`17.1 ns/lookup`** | **1.52×** (1.07–1.12× E2E, 0 RSS) | 0-diff SAM |
+| **Fast gzip (`libdeflate` + parallel BGZF)** (`ont_15k.fa.bgz`, pure I/O) | `208.5 ms` | **`77.7 ms`** | **2.68×** I/O (**1.11–1.25×** E2E at 8T) | 0-diff SAM/PAF |
+| CPU NEON chaining kernel (`n=40k`, default `max_skip=25` / `5000`) | `0.006s` / `0.023s` | `0.004s` / `0.009s` | **1.48×** / **2.39×** | 260/260 0-diff |
+| End-to-end `-x map-ont -a -t 1` / `-t 4` (`verified_fast=1`) | `0.312s` / `0.121s` | `0.264s` / `0.103s` | **1.18×** / **1.17×** | 0-diff SAM |
+| End-to-end `-x map-ont --max-chain-skip 5000 -t 1` (`verified_fast=1`) | `0.367s` | `0.277s` | **1.32×** | 0-diff SAM |
+| End-to-end `-x asm20 -a -t 1` / `-t 4` (80 × 25 kb + SVs) | `3.175s` / `1.018s` | `2.534s` / `0.851s` | **1.25×** / **1.20×** | 0-diff SAM |
 
 ### What Was Done (and What the Oracle Caught)
 1. **Two-mode SoA NEON chaining** ([`verified_fast/src/lchain_soa_proto.c`](verified_fast/src/lchain_soa_proto.c) wired into [`lchain.c`](lchain.c)):
@@ -25,9 +26,11 @@
    - Unrolled the `H[]` exact-max loop to 16 cells/iter across 4 accumulators.
    - **Real catch:** The SAM diff oracle caught a subtle tie-breaking rule in stock KSW2's 4-lane SSE reduction (smallest `(t - st0) % 4` lane wins before smallest `t`), which we matched bit-for-bit.
    - **Empirical discipline:** Also tested 4-wide NEON `hash64` batching in `sketch.c`, measured a ~1–3% regression on Apple Silicon's wide scalar ALU, and reverted it.
-3. **Apple Silicon Metal GPU Exact Chaining** ([`verified_fast/metal/lchain_metal.metal`](verified_fast/metal/lchain_metal.metal) + [`lchain_metal_host.m`](verified_fast/metal/lchain_metal_host.m)):
-   - Zero-copy unified memory (`MTLResourceStorageModeShared`) with 1 32-lane SIMD-group per read, 5-stage `simd_shuffle_down` tree reduction, and the 64-bit unsigned packed argmax key proved in [`WarpArgmaxEquiv.lean`](verified_fast/lean/WarpArgmaxEquiv.lean).
-   - Uses explicit `fma()` + `MTLMathModeSafe` for 0-ULP FP parity with Apple Clang `-O2`, passing **120/120** adversarial/cDNA/multi-seg cases **100% bit-for-bit** against stock `lchain.c` while hitting **39.3× vs. 1T Stock CPU (5.6× vs. 8T Stock CPU)** on M5 Pro GPU.
+3. **Round 2 Arena Grafts (all 0-diff verified on Apple M5 Pro):**
+   - **Metal GPU Zero-Copy Ring + Batched `ksw_extd2`** ([`verified_fast/metal/ROUND2_REPORT.md`](verified_fast/metal/ROUND2_REPORT.md)): 3-slot persistent `MTLResourceStorageModeShared` ring overlapped with 8T CPU backtrack (**39.5× vs 1T / 5.95× vs 8T / 2.40× vs NEON 8T** E2E chaining), plus batched Metal `ksw_extd2` (`ksw2_metal.metal`, **200/200 0-diff**, **7.16× vs 1T / 1.12× vs 8T**).
+   - **16-Way Inter-Task NEON `ksw_extd2`** ([`verified_fast/intertask/ROUND2_REPORT.md`](verified_fast/intertask/ROUND2_REPORT.md)): Zero-spill 16-alignment-wide NEON kernel (`mla.16b + tbl.16b`, length-bucketed, **263 + 22,528 0-diff**, **1.68× vs stock / 2.36× vs intra-NEON** on short gap-fills).
+   - **3-Stage Software-Pipelined Index Prefetch + Linux Huge-Page Slab** ([`verified_fast/hugepages/ROUND2_REPORT.md`](verified_fast/hugepages/ROUND2_REPORT.md)): `mm_idx_collect_seeds_prefetch()` (`idx_prefetch=1`, enabled in `verified_fast=1`) delivers **1.52×** on seed lookups and **1.07–1.12× E2E** with 0 extra RSS; empirically confirmed macOS Apple Silicon rejects `VM_FLAGS_SUPERPAGE_SIZE_2MB` (`EINVAL`), while `hugepage_index=1` supports Linux 1 GiB/2 MiB huge pages.
+   - **4-Tier Fast Gzip (`libdeflate` + Parallel BGZF + 1 MB `kseq`/`memchr`)** ([`verified_fast/fast_gzip/ROUND2_REPORT.md`](verified_fast/fast_gzip/ROUND2_REPORT.md)): `fast_gzip=1` (enabled in `verified_fast=1`) delivers **1.48–2.68×** pure I/O and **1.11–1.25×** E2E on `.fastq.gz`/`.bgz` at `-t 8` with graceful `zlib` fallback.
 4. **4 Lean 4 Proof Modules (`zero sorry`, Lean 4.36.0)** in [`verified_fast/lean/`](verified_fast/lean/):
    - [`ChainingSpec.lean`](verified_fast/lean/ChainingSpec.lean) — AoS→SoA unpacking, `mg_log2` bit-twiddling, Mode 1 reduction & `mode1_never_breaks`.
    - [`NeonExtEquiv.lean`](verified_fast/lean/NeonExtEquiv.lean) — `vextq_s8`, `vmaxq_s8`/`vminq_s8`, `vabdq_s32` (`sabd.4s`), `hash64` NEON, and `H[]` merge associativity.
@@ -39,12 +42,13 @@
 # 1. Verify all 4 Lean 4 proofs + C11 ABI guards + 260-case CPU NEON differential harness
 make -C verified_fast verify
 
-# 2. Run Metal GPU 120-case 0-diff oracle + M5 Pro GPU vs. CPU benchmark (macOS Apple Silicon)
-make -C verified_fast metal-test
+# 2. Run Metal GPU chaining (120-case 0-diff) + Metal KSW2 (200-case 0-diff) + Inter-task NEON (263-case 0-diff)
+make -C verified_fast metal-test ksw2-metal-test
+make -C verified_fast/intertask -f Makefile.intertask run
 
-# 3. Build stock vs. verified-fast ARM64 binaries and run E2E 0-diff SAM benchmark
+# 3. Build stock vs. verified_fast=1 (NEON + idx_prefetch + fast_gzip) and run E2E 0-diff SAM benchmark
 make clean && make arm_neon=1 aarch64=1 -j && cp minimap2 minimap2_stock
-make clean && make arm_neon=1 aarch64=1 verified_neon=1 -j && cp minimap2 minimap2_fast
+make clean && make arm_neon=1 aarch64=1 verified_fast=1 -j && cp minimap2 minimap2_fast
 uv run verified_fast/bench/run_e2e_bench.py
 ```
 

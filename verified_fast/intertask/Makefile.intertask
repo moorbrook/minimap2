@@ -1,0 +1,32 @@
+CC       ?= cc
+ROOT     := ../..
+CFLAGS   := -O3 -mcpu=native -Wall -Wextra -fsigned-char
+CPPFLAGS := -DHAVE_KALLOC -I$(ROOT) -I.
+LIBS     := -lm -lz -lpthread
+
+TARGET   := test_intertask_neon
+
+.PHONY: all run clean
+
+all: $(TARGET)
+
+$(ROOT)/libminimap2.a:
+	$(MAKE) -C $(ROOT) arm_neon=1 aarch64=1 libminimap2.a
+
+ksw2_intertask_neon.o: ksw2_intertask_neon.c ksw2_intertask_neon.h $(ROOT)/ksw2.h
+	$(CC) -c $(CFLAGS) $(CPPFLAGS) $< -o $@
+
+ksw2_extd2_intratask.o: $(ROOT)/ksw2_extd2_sse.c $(ROOT)/ksw2.h $(ROOT)/verified_fast/c/neon_sse41_boost.h
+	$(CC) -c $(CFLAGS) $(CPPFLAGS) -I$(ROOT)/sse2neon -D__SSE2__ -DMM2_VERIFIED_NEON -Dksw_extd2_sse=ksw_extd2_neon_intratask $< -o $@
+
+test_intertask_neon.o: test_intertask_neon.c ksw2_intertask_neon.h $(ROOT)/ksw2.h
+	$(CC) -c $(CFLAGS) $(CPPFLAGS) $< -o $@
+
+$(TARGET): test_intertask_neon.o ksw2_intertask_neon.o ksw2_extd2_intratask.o $(ROOT)/libminimap2.a
+	$(CC) $(CFLAGS) $^ -o $@ $(LIBS)
+
+run: $(TARGET)
+	./$(TARGET)
+
+clean:
+	rm -f *.o $(TARGET)

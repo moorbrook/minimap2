@@ -98,6 +98,18 @@ typedef struct __kstring_t {
 #define kroundup32(x) (--(x), (x)|=(x)>>1, (x)|=(x)>>2, (x)|=(x)>>4, (x)|=(x)>>8, (x)|=(x)>>16, ++(x))
 #endif
 
+#ifdef MM2_FAST_GZIP
+#define __KS_FIND_CHAR(ks, ch, idx) do { \
+		unsigned char *__sep = (unsigned char*)memchr((ks)->buf + (ks)->begin, (ch), (ks)->end - (ks)->begin); \
+		(idx) = __sep ? (int)(__sep - (ks)->buf) : (ks)->end; \
+	} while (0)
+#else
+#define __KS_FIND_CHAR(ks, ch, idx) do { \
+		for ((idx) = (ks)->begin; (idx) < (ks)->end; ++(idx)) \
+			if ((ks)->buf[(idx)] == (ch)) break; \
+	} while (0)
+#endif
+
 #define __KS_GETUNTIL(SCOPE, __read) \
 	SCOPE int ks_getuntil2(kstream_t *ks, int delimiter, kstring_t *str, int *dret, int append) \
 	{ \
@@ -115,11 +127,9 @@ typedef struct __kstring_t {
 				} else break; \
 			} \
 			if (delimiter == KS_SEP_LINE) { \
-				for (i = ks->begin; i < ks->end; ++i) \
-					if (ks->buf[i] == '\n') break; \
+				__KS_FIND_CHAR(ks, '\n', i); \
 			} else if (delimiter > KS_SEP_MAX) { \
-				for (i = ks->begin; i < ks->end; ++i) \
-					if (ks->buf[i] == delimiter) break; \
+				__KS_FIND_CHAR(ks, delimiter, i); \
 			} else if (delimiter == KS_SEP_SPACE) { \
 				for (i = ks->begin; i < ks->end; ++i) \
 					if (isspace(ks->buf[i])) break; \
@@ -238,11 +248,19 @@ typedef struct __kstring_t {
 		kstream_t *f; \
 	} kseq_t;
 
+#ifdef MM2_FAST_GZIP
+#define KSEQ_INIT2(SCOPE, type_t, __read) \
+	KSTREAM_INIT2(SCOPE, type_t, __read, 1048576) \
+	__KSEQ_TYPE(type_t) \
+	__KSEQ_BASIC(SCOPE, type_t) \
+	__KSEQ_READ(SCOPE)
+#else
 #define KSEQ_INIT2(SCOPE, type_t, __read) \
 	KSTREAM_INIT2(SCOPE, type_t, __read, 16384) \
 	__KSEQ_TYPE(type_t) \
 	__KSEQ_BASIC(SCOPE, type_t) \
 	__KSEQ_READ(SCOPE)
+#endif
 
 #define KSEQ_INIT(type_t, __read) KSEQ_INIT2(static, type_t, __read)
 
