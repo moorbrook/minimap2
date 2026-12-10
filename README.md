@@ -1,3 +1,90 @@
+# Minimap2 — Formally Verified SIMD Acceleration Demo (`arena/synthesized`)
+
+> **What this fork demonstrates:** In **~31 minutes** wall-clock from a cold `git clone`, an LLM agent ran a 4-way parallel Arena workflow (**Frame → Fan out → Cross-judge → Pick → Graft → Verify**) on `lh3/minimap2` (`v2.31-r1302`), explored 4 distinct optimization & verification strategies in isolated git worktrees, grafted the best pieces, proved equivalence in **Lean 4 (zero `sorry`)**, wired the kernels into `minimap2`, and verified **0-byte SAM diffs** against stock `minimap2`.
+
+### Measured Speedups (Apple Silicon M5 Pro, `0-diff` vs. Stock `minimap2`)
+
+| Benchmark | Stock `minimap2` | Verified NEON (`verified_neon=1`) | Speedup | Equivalence |
+|---|---|---|---|---|
+| Chaining kernel (`n=40k`, default `max_skip=25`) | `0.006s` | `0.004s` | **1.47×** | 260/260 0-diff |
+| Chaining kernel (`n=40k`, `max_skip=5000`) | `0.023s` | `0.010s` | **2.36×** | 260/260 0-diff |
+| End-to-end `-x map-ont -a -t 1` (120 × 20 kb reads) | `0.318s` | `0.269s` | **1.18×** | 0-diff SAM |
+| End-to-end `-x map-ont --max-chain-skip 5000 -t 1` | `0.362s` | `0.287s` | **1.26×** | 0-diff SAM |
+| End-to-end `-x asm20 -a -t 1` (80 × 25 kb + SVs) | `3.113s` | `2.567s` | **1.21×** | 0-diff SAM |
+| End-to-end `-x asm20 --max-chain-skip 5000 -t 1` | `3.102s` | `2.541s` | **1.22×** | 0-diff SAM |
+| End-to-end `-x asm20 -a -t 4` (80 × 25 kb + SVs) | `0.988s` | `0.829s` | **1.19×** | 0-diff SAM |
+
+### What Was Done (and What the Oracle Caught)
+1. **Two-mode SoA NEON chaining** ([`verified_fast/src/lchain_soa_proto.c`](verified_fast/src/lchain_soa_proto.c) wired into [`lchain.c`](lchain.c)):
+   - Unpacks AoS `mm128_t` into SoA arrays (`rpos`, `qpos`, `qspan`, `sid`), uses 1-instruction `vabdq_s32` (`sabd.4s`), and splits into **Mode 1** (`i - st <= max_skip`, 2× unrolled pure SIMD reduction, zero `t[]` traffic) and **Mode 2** (`i - st > max_skip`, SIMD score evaluation + 1-branch all-invalid skip + exact descending `n_skip`/`t[]` commit).
+   - **Real catch:** Disassembling stock `lchain.o` revealed Clang `-O2` contracts 4 multiply-adds in `mg_log2`/`comput_sc` into `fmadd`; matching the exact FMA contraction tree prevented 1-ULP rounding flips across `(int)` truncation.
+2. **Native ARM64 NEON KSW2** ([`verified_fast/c/neon_sse41_boost.h`](verified_fast/c/neon_sse41_boost.h) wired into [`ksw2_extd2_sse.c`](ksw2_extd2_sse.c) & [`ksw2_extz2_sse.c`](ksw2_extz2_sse.c)):
+   - Replaced stock minimap2's `-DKSW_SSE2_ONLY` bitmask emulation on ARM64 with single-cycle `smax.16b`, `smin.16b`, `bsl.16b`, and 1-cycle `ext.16b` (`vextq_s8`) eliminating 9 SSE carry-shift instructions per 16-cell tile.
+   - Unrolled the `H[]` exact-max loop to 16 cells/iter across 4 accumulators.
+   - **Real catch:** The SAM diff oracle caught a subtle tie-breaking rule in stock KSW2's 4-lane SSE reduction (smallest `(t - st0) % 4` lane wins before smallest `t`), which we matched bit-for-bit.
+   - **Empirical discipline:** Also tested 4-wide NEON `hash64` batching in `sketch.c`, measured a ~1–3% regression on Apple Silicon's wide scalar ALU, and reverted it.
+3. **4 Lean 4 Proof Modules (`zero sorry`, Lean 4.36.0)** in [`verified_fast/lean/`](verified_fast/lean/):
+   - [`ChainingSpec.lean`](verified_fast/lean/ChainingSpec.lean) — AoS→SoA unpacking, `mg_log2` bit-twiddling, Mode 1 reduction & `mode1_never_breaks`.
+   - [`NeonExtEquiv.lean`](verified_fast/lean/NeonExtEquiv.lean) — `vextq_s8`, `vmaxq_s8`/`vminq_s8`, `vabdq_s32` (`sabd.4s`), `hash64` NEON, and `H[]` merge associativity.
+   - [`IsaMachineCodeEquiv.lean`](verified_fast/lean/IsaMachineCodeEquiv.lean) — Tacit-style AVX-512BW/F ISA semantics + NASM leaf kernels ([`verified_fast/asm/`](verified_fast/asm/)) ready for x86-64 AVX-512 Linux hosts.
+   - [`WarpArgmaxEquiv.lean`](verified_fast/lean/WarpArgmaxEquiv.lean) — 32-lane GPU warp-shuffle + 64-bit packed argmax proof ([`verified_fast/gpu/`](verified_fast/gpu/)).
+
+### Reproduce in 3 Commands
+```sh
+# 1. Verify all 4 Lean 4 proofs + C11 ABI guards + 260-case differential harness
+make -C verified_fast verify
+
+# 2. Build stock vs. verified-fast ARM64 binaries
+make clean && make arm_neon=1 aarch64=1 -j && cp minimap2 minimap2_stock
+make clean && make arm_neon=1 aarch64=1 verified_neon=1 -j && cp minimap2 minimap2_fast
+
+# 3. Run end-to-end 0-diff SAM benchmark
+uv run verified_fast/bench/run_e2e_bench.py
+```
+
+Full docs: [`verified_fast/README.md`](verified_fast/README.md) · [`verified_fast/DESIGN.md`](verified_fast/DESIGN.md) · [`verified_fast/SYNTHESIS_NOTE.md`](verified_fast/SYNTHESIS_NOTE.md) · [`verified_fast/SEED_PROMPT.md`](verified_fast/SEED_PROMPT.md)
+
+<details>
+<summary><strong>Exact Seed Prompt Used to Start the Arena Run</strong></summary>
+
+```markdown
+clone minimap2 https://github.com/lh3/minimap2
+
+and then use pstack arena skill
+
+/arena
+
+Task: Produce a concrete, runnable plan + initial implementation sketch for a formally proven, faster machine-code version of minimap2’s dominant hot paths (primarily chaining and base-level alignment / ksw2, secondarily minimizer seeding).
+
+Goal: Explore multiple distinct techniques in parallel without pre-judging which will win. The final artifact must make it possible to claim observational equivalence to a known-good stock minimap2 (or mm2-fast with --max-chain-skip set high enough) while targeting maximal hardware exploitation.
+
+Artifact each candidate must produce (in its own worktree):
+- A short design document describing the chosen technique(s).
+- Concrete next steps / code skeleton / Lean sketch / build instructions that a human or follow-on agent could immediately continue.
+- Explicit statement of how equivalence will be established (empirical differential testing is acceptable as a start, but Lean-style machine-code equivalence proofs in the spirit of Tacit Research’s “proved-faster-machine-code” approach should be preferred or planned).
+- Expected performance levers and any bare-metal / Ring-0 / pure-NASM / SASS angles that are realistic.
+
+Context the candidates must respect:
+- Stock minimap2 is already well-engineered C with SSE/AVX.
+- mm2-fast exists (AVX-512 chaining + alignment, claims identical output under appropriate max-skip).
+- Tacit Research (tacitresearch.com/blog/proved-faster-machine-code) showed an agent can rewrite hot functions and prove equivalence in Lean against a machine-code semantics model, yielding real speedups.
+- Extreme “based” options in the spirit of llm.asm (pure NASM, bare-metal Multiboot/UEFI, hand-written SASS, zero libc, huge pages, APIC bring-up) are allowed if the candidate can argue they are feasible for the equivalence goal.
+- Do not assume one technique is superior. Try different angles: hand-written AVX-512 NASM with Lean proofs, incremental rewrite of mm2-fast kernels, GPU SASS for chaining, pure Rust + verification, hybrid empirical + formal, etc.
+
+Rubric (for later judging — candidates do not see this):
+1. Strength and practicality of the equivalence claim (formal Lean machine-code proof preferred; rigorous differential testing acceptable).
+2. Realism of the performance approach given current hardware (x86-64 AVX-512, possible GPU SASS, etc.).
+3. Clarity and actionability of the next implementation steps.
+4. Coherence and maintainability of the design (a future person can extend it without breaking invariants).
+5. Willingness to explore non-obvious techniques without dogmatic attachment to one style.
+
+Run the full arena process (Frame → Fan out → Cross-judge → Pick → Graft → Verify). Output the synthesized artifact plus the synthesis note.
+```
+
+</details>
+
+---
+
 [![GitHub Downloads](https://img.shields.io/github/downloads/lh3/minimap2/total.svg?style=social&logo=github&label=Download)](https://github.com/lh3/minimap2/releases)
 [![BioConda Install](https://img.shields.io/conda/dn/bioconda/minimap2.svg?style=flag&label=BioConda%20install)](https://anaconda.org/bioconda/minimap2)
 [![PyPI](https://img.shields.io/pypi/v/mappy.svg?style=flat)](https://pypi.python.org/pypi/mappy)

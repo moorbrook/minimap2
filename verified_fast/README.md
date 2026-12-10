@@ -38,4 +38,4 @@ make clean && make arm_neon=1 aarch64=1 verified_neon=1 -j && cp minimap2 minima
 uv run verified_fast/bench/run_e2e_bench.py
 ```
 
-See [DESIGN.md](DESIGN.md) for the full architecture and [SYNTHESIS_NOTE.md](SYNTHESIS_NOTE.md) for the 4-candidate Arena scorecard.
+See [DESIGN.md](DESIGN.md) for the full architecture, [SYNTHESIS_NOTE.md](SYNTHESIS_NOTE.md) for the 4-candidate Arena scorecard, and [SEED_PROMPT.md](SEED_PROMPT.md) for the exact prompt that started the run.
