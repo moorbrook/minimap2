@@ -4,10 +4,12 @@
 
 ### Measured Speedups (Apple Silicon M5 Pro, `0-diff` vs. Stock `minimap2`)
 
-| Benchmark | Stock `minimap2` | Verified NEON (`verified_neon=1`) | Speedup | Equivalence |
+| Benchmark | Stock `minimap2` | Verified Fast | Speedup | Equivalence |
 |---|---|---|---|---|
-| Chaining kernel (`n=40k`, default `max_skip=25`) | `0.006s` | `0.004s` | **1.47×** | 260/260 0-diff |
-| Chaining kernel (`n=40k`, `max_skip=5000`) | `0.023s` | `0.010s` | **2.36×** | 260/260 0-diff |
+| **Metal GPU chaining** (`256×1500` reads, `max_skip=5000`, DP wall) | `0.207s` (1T) / `0.030s` (8T) | **`0.005s`** (M5 Pro GPU) | **39.3×** (vs 1T) / **5.6×** (vs 8T) | 120/120 + batch 0-diff |
+| **Metal GPU chaining** (`128×4000` reads, `max_skip=5000`, DP wall) | `0.285s` (1T) / `0.041s` (8T) | **`0.011s`** (M5 Pro GPU) | **26.7×** (vs 1T) / **3.8×** (vs 8T) | 120/120 + batch 0-diff |
+| CPU NEON chaining kernel (`n=40k`, default `max_skip=25`) | `0.006s` | `0.004s` | **1.47×** | 260/260 0-diff |
+| CPU NEON chaining kernel (`n=40k`, `max_skip=5000`) | `0.023s` | `0.010s` | **2.36×** | 260/260 0-diff |
 | End-to-end `-x map-ont -a -t 1` (120 × 20 kb reads) | `0.318s` | `0.269s` | **1.18×** | 0-diff SAM |
 | End-to-end `-x map-ont --max-chain-skip 5000 -t 1` | `0.362s` | `0.287s` | **1.26×** | 0-diff SAM |
 | End-to-end `-x asm20 -a -t 1` (80 × 25 kb + SVs) | `3.113s` | `2.567s` | **1.21×** | 0-diff SAM |
@@ -23,7 +25,10 @@
    - Unrolled the `H[]` exact-max loop to 16 cells/iter across 4 accumulators.
    - **Real catch:** The SAM diff oracle caught a subtle tie-breaking rule in stock KSW2's 4-lane SSE reduction (smallest `(t - st0) % 4` lane wins before smallest `t`), which we matched bit-for-bit.
    - **Empirical discipline:** Also tested 4-wide NEON `hash64` batching in `sketch.c`, measured a ~1–3% regression on Apple Silicon's wide scalar ALU, and reverted it.
-3. **4 Lean 4 Proof Modules (`zero sorry`, Lean 4.36.0)** in [`verified_fast/lean/`](verified_fast/lean/):
+3. **Apple Silicon Metal GPU Exact Chaining** ([`verified_fast/metal/lchain_metal.metal`](verified_fast/metal/lchain_metal.metal) + [`lchain_metal_host.m`](verified_fast/metal/lchain_metal_host.m)):
+   - Zero-copy unified memory (`MTLResourceStorageModeShared`) with 1 32-lane SIMD-group per read, 5-stage `simd_shuffle_down` tree reduction, and the 64-bit unsigned packed argmax key proved in [`WarpArgmaxEquiv.lean`](verified_fast/lean/WarpArgmaxEquiv.lean).
+   - Uses explicit `fma()` + `MTLMathModeSafe` for 0-ULP FP parity with Apple Clang `-O2`, passing **120/120** adversarial/cDNA/multi-seg cases **100% bit-for-bit** against stock `lchain.c` while hitting **39.3× vs. 1T Stock CPU (5.6× vs. 8T Stock CPU)** on M5 Pro GPU.
+4. **4 Lean 4 Proof Modules (`zero sorry`, Lean 4.36.0)** in [`verified_fast/lean/`](verified_fast/lean/):
    - [`ChainingSpec.lean`](verified_fast/lean/ChainingSpec.lean) — AoS→SoA unpacking, `mg_log2` bit-twiddling, Mode 1 reduction & `mode1_never_breaks`.
    - [`NeonExtEquiv.lean`](verified_fast/lean/NeonExtEquiv.lean) — `vextq_s8`, `vmaxq_s8`/`vminq_s8`, `vabdq_s32` (`sabd.4s`), `hash64` NEON, and `H[]` merge associativity.
    - [`IsaMachineCodeEquiv.lean`](verified_fast/lean/IsaMachineCodeEquiv.lean) — Tacit-style AVX-512BW/F ISA semantics + NASM leaf kernels ([`verified_fast/asm/`](verified_fast/asm/)) ready for x86-64 AVX-512 Linux hosts.
@@ -31,14 +36,15 @@
 
 ### Reproduce in 3 Commands
 ```sh
-# 1. Verify all 4 Lean 4 proofs + C11 ABI guards + 260-case differential harness
+# 1. Verify all 4 Lean 4 proofs + C11 ABI guards + 260-case CPU NEON differential harness
 make -C verified_fast verify
 
-# 2. Build stock vs. verified-fast ARM64 binaries
+# 2. Run Metal GPU 120-case 0-diff oracle + M5 Pro GPU vs. CPU benchmark (macOS Apple Silicon)
+make -C verified_fast metal-test
+
+# 3. Build stock vs. verified-fast ARM64 binaries and run E2E 0-diff SAM benchmark
 make clean && make arm_neon=1 aarch64=1 -j && cp minimap2 minimap2_stock
 make clean && make arm_neon=1 aarch64=1 verified_neon=1 -j && cp minimap2 minimap2_fast
-
-# 3. Run end-to-end 0-diff SAM benchmark
 uv run verified_fast/bench/run_e2e_bench.py
 ```
 

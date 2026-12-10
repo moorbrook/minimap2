@@ -4,10 +4,12 @@ Formally verified, bit-exact SIMD acceleration of `minimap2` (`v2.31-r1302`) hot
 
 ## Measured Results (Apple Silicon M5 Pro, 0-diff vs. Stock `minimap2`)
 
-| Benchmark | Stock | Verified NEON (`verified_neon=1`) | Speedup | Equivalence |
+| Benchmark | Stock | Verified Fast | Speedup | Equivalence |
 |---|---|---|---|---|
-| Chaining kernel (`n=40k`, `max_skip=25`) | `0.006s` | `0.004s` | **1.47×** | 260/260 0-diff |
-| Chaining kernel (`n=40k`, `max_skip=5000`) | `0.023s` | `0.010s` | **2.36×** | 260/260 0-diff |
+| **Metal GPU chaining** (`256×1500` reads, `max_skip=5000`) | `0.207s` (1T) / `0.030s` (8T) | **`0.005s`** (M5 Pro GPU) | **39.3×** (1T) / **5.6×** (8T) | 120/120 0-diff |
+| **Metal GPU chaining** (`128×4000` reads, `max_skip=5000`) | `0.285s` (1T) / `0.041s` (8T) | **`0.011s`** (M5 Pro GPU) | **26.7×** (1T) / **3.8×** (8T) | 120/120 0-diff |
+| CPU NEON chaining (`n=40k`, `max_skip=25`) | `0.006s` | `0.004s` | **1.47×** | 260/260 0-diff |
+| CPU NEON chaining (`n=40k`, `max_skip=5000`) | `0.023s` | `0.010s` | **2.36×** | 260/260 0-diff |
 | End-to-end `-x map-ont -a -t 1` | `0.318s` | `0.269s` | **1.18×** | 0-diff SAM |
 | End-to-end `-x map-ont --max-chain-skip 5000 -t 1` | `0.362s` | `0.287s` | **1.26×** | 0-diff SAM |
 | End-to-end `-x asm20 -a -t 1` (SVs) | `3.113s` | `2.567s` | **1.21×** | 0-diff SAM |
